@@ -65,10 +65,10 @@ export const theme = {
 
 // What a terminal acts on instead of showing it: control characters (all but tab and line break),
 // and the marks that show text in another order than it is in.
-const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const UNSEEN = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-// An OSC sequence, like a link's, goes whole, so its address isn't left as text.
-const ESCAPES = /\x1b\[[0-9;]*m|\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+// An OSC sequence, like a link's, goes whole, so its address isn't left as text. One without an
+// end stops where its line does, so it can't hide the lines after it.
+const ESCAPES = /(?:\x1b\[|\x9b)[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?|\x1b[ -\/]*[0-~]?|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 /** A color or style code (SGR), like ESC[32m. */
 export const SGR = /^\x1b\[[0-9;]*m$/;
 
@@ -88,7 +88,8 @@ export function visible(text, { lines = false } = {}) {
 
 /** What a command or the model wrote, without color codes and other control characters. */
 export function plainText(text) {
-  return stripVTControlCharacters(String(text ?? "")).replace(CONTROLS, "");
+  // Not with stripVTControlCharacters: Node 22's also drops a word between a color code and a bell.
+  return String(text ?? "").replace(ESCAPES, "");
 }
 
 /** Text with its colors and styles, but without what could move the cursor or change the terminal. */

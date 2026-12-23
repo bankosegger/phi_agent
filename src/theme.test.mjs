@@ -56,6 +56,11 @@ describe("text from elsewhere", () => {
     expect(onlyStyles(text)).toBe("\x1b[31mred\x1b[0m\n\tdone");
     // The start of a sequence that came in two pieces is dropped, so the rest is only text.
     expect(plainText("\x1b") + plainText("[2J")).toBe("[2J");
+    // A bell ends a title, but not a color: the text between those stays.
+    expect(plainText("\x1b]0;my title\x07\x1b[31mred\x07")).toBe("red");
+    expect(plainText("\x1b]0;no end\nnext")).toBe("\nnext");
+    // Saving the cursor, resetting styles as tput does, and an 8-bit color code.
+    for (const clean of [plainText, onlyStyles]) expect(clean("\x1b7\x1b(Bdone\x1b8\x9b0m")).toBe("done");
   });
 });
 

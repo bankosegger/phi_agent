@@ -21,23 +21,24 @@ function entriesStartingWith(dir, start) {
 }
 
 /**
- * Tab completion for the prompt: command names after a "/", model IDs after "/model ", and
- * otherwise the path the last word starts, from the project folder (`cwd`) unless it is
- * absolute: "src/ap" becomes "src/app.js", and "@docs/m" becomes "@docs/mockup.png".
- * Returns [completions, the end of the line they replace], as readline's completer does.
+ * Tab completion for the prompt: command names after a "/", what a command takes (`choices`, by
+ * its name, like { "/model": [IDs] }), and otherwise the path the last word starts, from the
+ * project folder (`cwd`) unless it is absolute: "src/ap" becomes "src/app.js", and "@docs/m"
+ * becomes "@docs/mockup.png". Returns [completions, the end of the line they replace], as
+ * readline's completer does.
  */
-export function completeLine(line, { commands = [], models = [], cwd = process.cwd() } = {}) {
+export function completeLine(line, { commands = [], choices = {}, cwd = process.cwd() } = {}) {
   // A command is a slash and a name, like /fix-tests; "/home/me/sh" is a path.
   if (/^\/[\w-]*$/i.test(line)) {
     return [commands.filter((command) => command.startsWith(line.toLowerCase())), line];
   }
-  const model = line.match(/^\/model\s+(\S*)$/i);
-  if (model) {
-    return [models.filter((id) => id.startsWith(model[1])).slice(0, MAX_COMPLETIONS), model[1]];
+  const [, command, argument] = line.match(/^(\/[\w-]+)\s+(\S*)$/) ?? [];
+  if (Object.hasOwn(choices, command?.toLowerCase())) {
+    return [choices[command.toLowerCase()].filter((choice) => choice.startsWith(argument)).slice(0, MAX_COMPLETIONS), argument];
   }
 
-  // The last word, without an @ in front: that stays.
-  const path = line.match(/(?:^|\s)@?([^\s@]+)$/)?.[1];
+  // The last word, without an @ in front, or the ! of a shell command: that stays.
+  const path = line.match(/(?:^!?|\s)@?([^\s@]+)$/)?.[1];
   if (!path) return [[], line];
   const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1;
   const folder = path.slice(0, cut);

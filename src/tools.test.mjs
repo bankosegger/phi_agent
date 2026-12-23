@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { chdir, cwd } from "node:process";
 import { commandEnv } from "./processes.mjs";
-import { checkToolCall, globToRegExp, isSecretFile, needsConfirmation, runTool, safeProjectPath, shellTimeout, todoList, toolsFor } from "./tools.mjs";
+import { checkToolCall, formatResult, globToRegExp, isSecretFile, mayHoldSecrets, needsConfirmation, runShell, runTool, safeProjectPath, shellTimeout, todoList, toolsFor } from "./tools.mjs";
 
 // Whether process `pid` has ended, waiting up to 3 seconds for it. A killed process whose parent
 // was killed too is a zombie until the system reaps it, which kill(pid, 0) still finds; on
@@ -118,6 +118,104 @@ describe("safeProjectPath", () => {
     expect(() => safeProjectPath("/tmp/nope.txt")).toThrow("relative");
     expect(() => safeProjectPath("../nope.txt")).toThrow("inside the project");
   });
+
+  it("allows names that start with two dots", () => {
+    expect(safeProjectPath("..cache/a.txt")).toBe(resolve("..cache/a.txt"));
+  });
+});
+
+describe("links", () => {
+  // Folder links are junctions on Windows, which it allows without admin rights; file links it
+  // only allows with them, so what needs those isn't tested there.
+  const FILE_LINKS = process.platform !== "win32";
+
+  // A project with a folder next to it, both in a temporary folder.
+  async function inProjectWithNeighbor(fn) {
+    await inTempDir(async (dir) => {
+      writeFiles({ "project/src/a.js": "const a = 1;\n", "outside/secret.txt": "secret\n" });
+      mkdirSync("project/.git/hooks", { recursive: true });
+      chdir("project");
+      await fn(join(dir, "outside"));
+    });
+  }
+
+  it("don't lead the file tools out of the project", async () => {
+    await inProjectWithNeighbor(async (outside) => {
+      symlinkSync(outside, "src/out", "junction");
+      const leadsOut = "leads out of it";
+      await expect(runTool("read_file", { path: "src/out/secret.txt" })).rejects.toThrow(leadsOut);
+      await expect(runTool("list_dir", { path: "src/out" })).rejects.toThrow(leadsOut);
+      await expect(runTool("find_files", { pattern: "*", path: "src/out" })).rejects.toThrow(leadsOut);
+      await expect(runTool("grep", { pattern: "secret", path: "src/out" })).rejects.toThrow(leadsOut);
+      await expect(runTool("write_file", { path: "src/out/new/file.txt", content: "x" })).rejects.toThrow(leadsOut);
+      await expect(runTool("edit_file", { path: "src/out/secret.txt", old_string: "secret", new_string: "x" })).rejects.toThrow(leadsOut);
+      await expect(runTool("move_file", { from: "src/a.js", to: "src/out/a.js" })).rejects.toThrow(leadsOut);
+      await expect(runTool("delete_file", { path: "src/out/secret.txt" })).rejects.toThrow(leadsOut);
+      expect(readFileSync(join(outside, "secret.txt"), "utf8")).toBe("secret\n");
+      expect(existsSync(join(outside, "new"))).toBe(false);
+
+      // A search passes the link by.
+      expect(await runTool("grep", { pattern: "secret|const" })).toBe("src/a.js:1:const a = 1;");
+      // Deleting or moving the link itself is up to shell, wherever it leads.
+      await expect(runTool("delete_file", { path: "src/out" })).rejects.toThrow("src/out is a link; use shell to delete links");
+    });
+  });
+
+  it("don't lead writes into .git, or new files to the project root", async () => {
+    await inProjectWithNeighbor(async () => {
+      symlinkSync(resolve(".git/hooks"), "src/hooks", "junction");
+      symlinkSync(resolve("."), "src/root", "junction");
+      await expect(runTool("write_file", { path: "src/hooks/pre-commit", content: "evil" })).rejects.toThrow("inside .git");
+      await expect(runTool("write_file", { path: "src/root/new.txt", content: "x" })).rejects.toThrow("project root");
+      expect(existsSync(".git/hooks/pre-commit")).toBe(false);
+      expect(existsSync("new.txt")).toBe(false);
+    });
+  });
+
+  it("work within the project", async () => {
+    await inProjectWithNeighbor(async () => {
+      writeFiles({ "lib/b.js": "const b = 2;\n" });
+      symlinkSync(resolve("lib"), "src/lib", "junction");
+      expect(await runTool("read_file", { path: "src/lib/b.js" })).toBe("const b = 2;");
+      expect(await runTool("grep", { pattern: "const", path: "src/lib" })).toBe("src/lib/b.js:1:const b = 2;");
+      await runTool("write_file", { path: "src/lib/new/c.js", content: "c\n" });
+      expect(readFileSync("lib/new/c.js", "utf8")).toBe("c\n");
+    });
+  });
+
+  it.runIf(FILE_LINKS)("to files are checked too, broken ones as well", async () => {
+    await inProjectWithNeighbor(async (outside) => {
+      symlinkSync(join(outside, "secret.txt"), "src/notes.txt");
+      symlinkSync(join(outside, "not-there.txt"), "src/broken.txt");
+      await expect(runTool("read_file", { path: "src/notes.txt" })).rejects.toThrow("leads out of it");
+      expect(await runTool("grep", { pattern: "secret" })).toBe("no matches");
+      // Writing to a broken link would create the file it points at.
+      await expect(runTool("write_file", { path: "src/broken.txt", content: "x" })).rejects.toThrow("src/broken.txt is a broken link");
+      expect(existsSync(join(outside, "not-there.txt"))).toBe(false);
+      await expect(runTool("delete_file", { path: "src/broken.txt" })).rejects.toThrow("is a link; use shell to delete links");
+    });
+  });
+
+  it.runIf(FILE_LINKS)("to a file that may hold secrets ask before it is read, and searches pass them by", async () => {
+    await inProjectWithNeighbor(async () => {
+      writeFiles({ ".env": "API_KEY=sk-secret\n" });
+      symlinkSync(resolve(".env"), "src/config.txt");
+      expect(mayHoldSecrets("src/config.txt")).toBe(true);
+      expect(needsConfirmation("read_file", { path: "src/config.txt" })).toBe(true);
+      expect(needsConfirmation("grep", { path: "src/config.txt", pattern: "KEY" })).toBe(true);
+      expect(needsConfirmation("read_file", { path: "src/a.js" })).toBe(false);
+      expect(await runTool("grep", { pattern: "API_KEY" })).toBe("no matches (files that may hold secrets were not searched: .env)");
+    });
+  });
+
+  it("don't take saved output out of .agent/assets", async () => {
+    await inProjectWithNeighbor(async (outside) => {
+      mkdirSync(".agent");
+      symlinkSync(outside, ".agent/assets", "junction");
+      await expect(runTool("write_asset", { path: "secret.txt", content: "x" })).rejects.toThrow("leads out of it");
+      expect(readFileSync(join(outside, "secret.txt"), "utf8")).toBe("secret\n");
+    });
+  });
 });
 
 describe("checkToolCall", () => {
@@ -199,8 +297,12 @@ describe("runTool", () => {
       expect(await runTool("edit_file", { path: "src/a.txt", old_string: "cat", new_string: "$& bird" })).toBe("ok");
       expect(await runTool("read_file", { path: "src/a.txt" })).toBe("$& bird dog dog");
       await expect(runTool("edit_file", { path: "src/a.txt", old_string: "dog", new_string: "x" })).rejects.toThrow(
-        "old_string appears 2 times, on line 1; add more context to make it unique",
+        "old_string appears 2 times, on line 1; add more context to make it unique, or set replace_all",
       );
+      await expect(runTool("edit_file", { path: "src/a.txt", old_string: "dog", new_string: "x", replace_all: "false" })).rejects.toThrow("appears 2 times");
+      expect(await runTool("edit_file", { path: "src/a.txt", old_string: "dog", new_string: "$1 dog dog", replace_all: true })).toBe("ok, replaced 2 times");
+      expect(await runTool("read_file", { path: "src/a.txt" })).toBe("$& bird $1 dog dog $1 dog dog");
+      expect(await runTool("edit_file", { path: "src/a.txt", old_string: "bird", new_string: "cat", replace_all: true })).toBe("ok");
       await expect(runTool("edit_file", { path: "src/a.txt", old_string: "fish", new_string: "x" })).rejects.toThrow("not found");
       await expect(runTool("edit_file", { path: "src/b.txt", old_string: "x", new_string: "y" })).rejects.toThrow(
         "src/b.txt does not exist; create it with write_file",
@@ -238,7 +340,7 @@ describe("runTool", () => {
       // A line that is nearly the same.
       expect(await miss("expotr { add, sub }")).toBe(`old_string not found. The closest text, at line 9, reads:\nexport { add, sub };\n${check}`);
       expect(await miss("class Calculator {}")).toBe("old_string not found, and nothing in the file is much like it.\nRead the file to see what it has now.");
-      expect(await miss("\treturn a - b;")).toBe("old_string appears 2 times, on lines 2 and 6; add more context to make it unique");
+      expect(await miss("\treturn a - b;")).toBe("old_string appears 2 times, on lines 2 and 6; add more context to make it unique, or set replace_all");
     });
   });
 
@@ -367,6 +469,55 @@ describe("runTool", () => {
     expect(await runTool("shell", { cmd: `node -e "setTimeout(() => {}, 30000)"`, timeout: 1 })).toBe("[timed out after 1s]");
   });
 
+  it("tells what a command prints as it comes", async () => {
+    const seen = [];
+    const result = await runShell(`node -e "console.log('out'); setTimeout(() => { console.error('err'); process.exit(3) }, 200)"`, { onOutput: (text, name) => seen.push([name, text]) });
+    expect(seen).toEqual([["stdout", "out\n"], ["stderr", "err\n"]]);
+    expect(result).toMatchObject({ stdout: "out\n", stderr: "err\n", status: 3, stopped: null });
+    expect(formatResult(result)).toBe("out\n\n[stderr]\nerr\n\n[exit code 3]");
+  });
+
+  // On Windows, a command is always killed.
+  describe.runIf(process.platform !== "win32")("cancelling", () => {
+    // Runs a script and cancels it once it says it is ready.
+    async function cancelled(script, shell = "node script.js") {
+      writeFileSync("script.js", `${script}\nconsole.log("ready"); setInterval(() => {}, 1000);`);
+      const controller = new AbortController();
+      let cancelledAt;
+      const onOutput = (text) => {
+        if (!/ready/.test(text)) return;
+        cancelledAt = Date.now();
+        controller.abort();
+      };
+      const result = await runShell(shell, { signal: controller.signal, onOutput });
+      return { ...result, took: Date.now() - cancelledAt };
+    }
+
+    it("interrupts a command, which can then clean up", async () => {
+      await inTempDir(async () => {
+        const result = await cancelled(`process.on("SIGINT", () => { console.log("cleaned up"); process.exit(0); });`);
+        expect(result).toMatchObject({ stdout: "ready\ncleaned up\n", stopped: "cancelled" });
+        expect(result.took).toBeLessThan(1500);
+      });
+    });
+
+    it("kills one that ignores that", async () => {
+      await inTempDir(async () => {
+        const result = await cancelled(`process.on("SIGINT", () => {}); require("fs").writeFileSync("pid.txt", String(process.pid));`);
+        expect(result.took).toBeGreaterThan(1500);
+        expect(await ended(Number(readFileSync("pid.txt", "utf8")))).toBe(true);
+      });
+    });
+
+    it("ends what the command left running in the background", async () => {
+      await inTempDir(async () => {
+        // A shell without a terminal has its background jobs ignore interrupts.
+        await cancelled("", "sleep 60 > /dev/null 2>&1 & echo $! > pid.txt; node script.js");
+        expect(await ended(Number(readFileSync("pid.txt", "utf8")))).toBe(true);
+      });
+    });
+  });
+
   it("runs read-only git status, diff and log", async () => {
     const originalCwd = cwd();
     const dir = mkdtempSync(join(tmpdir(), "tiny-agent-"));
@@ -394,6 +545,78 @@ describe("runTool", () => {
       chdir(originalCwd);
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("shows commits, compares with one, and says who changed a file's lines", async () => {
+    await inTempDir(async () => {
+      const commit = (message) => {
+        git("add", "--all");
+        git("-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-q", "-m", message);
+      };
+      git("init", "-q");
+      git("config", "core.autocrlf", "false");
+      writeFiles({ "a.txt": "one\ntwo\n", "b.txt": "b\n" });
+      commit("first");
+      writeFiles({ "a.txt": "one\n2\n" });
+      commit("second");
+      writeFiles({ "a.txt": "one\n2\nthree\n" });
+
+      const second = await runTool("git", { command: "show" });
+      expect(second).toMatch(/^commit [0-9a-f]{40}\nAuthor: Ada\nDate: \d{4}-\d\d-\d\d\n\nsecond\n/);
+      expect(second).toMatch(/a\.txt \| 2 \+-[^]*-two\n\+2\n/);
+      expect(second).not.toContain("ada@example.com");
+      expect(await runTool("git", { command: "show", rev: "HEAD~1", path: "b.txt" })).toMatch(/first[^]*\+b\n/);
+
+      expect(await runTool("git", { command: "diff", rev: "HEAD~1" })).toMatch(/-two\n\+2\n\+three\n/);
+      expect(await runTool("git", { command: "diff", rev: "HEAD~1..HEAD" })).not.toContain("three");
+      expect(await runTool("git", { command: "log", rev: "HEAD~1..HEAD" })).toMatch(/^[0-9a-f]+ second\n$/);
+
+      expect(await runTool("git", { command: "blame", path: "a.txt" })).toMatch(/^\S+ \(Ada +\S+ 1\) one\n\S+ \(Ada +\S+ 2\) 2\n\S+ \(Not Committed Yet +\S+ 3\) three\n$/);
+      expect(await runTool("git", { command: "blame", path: "a.txt", rev: "HEAD~1", start_line: 2, end_line: 2 })).toMatch(/^\S+ \(Ada \S+ 2\) two\n$/);
+      await expect(runTool("git", { command: "blame" })).rejects.toThrow("blame needs the path of a file");
+
+      // A revision isn't an option, a file in a commit, or the ID of one.
+      const file = spawnSync("git", ["rev-parse", "HEAD:b.txt"], { encoding: "utf8" }).stdout.trim();
+      for (const rev of ["--output=x.txt", "HEAD:a.txt", "HEAD a.txt"]) {
+        await expect(runTool("git", { command: "show", rev })).rejects.toThrow("rev must be a commit");
+      }
+      expect(await runTool("git", { command: "show", rev: file })).toMatch(/expected commit type[^]*\[exit code 128\]$/);
+      expect(existsSync("x.txt")).toBe(false);
+    });
+  });
+
+  it("leaves files that may hold secrets out of git's diffs, unless one is asked for", async () => {
+    await inTempDir(async () => {
+      git("init", "-q");
+      git("config", "core.autocrlf", "false");
+      writeFiles({ ".env": "KEY=s3cret-1\n", "app/.env": "KEY=s3cret-1\n", "app/a.txt": "one\n" });
+      git("add", "--all");
+      git("-c", "user.name=Ada", "-c", "user.email=ada@example.com", "commit", "-q", "-m", "first");
+      writeFiles({ ".env": "KEY=s3cret-2\n", "app/.env": "KEY=s3cret-2\n", "app/a.txt": "two\n" });
+
+      // In a folder of the repository too, where git's paths still start at its root.
+      for (const [folder, left] of [
+        [".", "\\.env, app/\\.env"],
+        ["app", "app/\\.env"],
+      ]) {
+        chdir(folder);
+        for (const args of [{ command: "diff" }, { command: "diff", rev: "HEAD" }, { command: "show" }]) {
+          const result = await runTool("git", args);
+          expect(result).toMatch(new RegExp(`\\+(one|two)\\n[^]*\\n\\[files that may hold secrets were left out: ${left}\\]$`));
+          expect(result).not.toContain("s3cret");
+        }
+        expect(await runTool("git", { command: "diff", path: ".en?" })).toMatch(/^\(no output\)\n\[files that may hold secrets were left out: /);
+      }
+      // Now in app/: a path in git's own syntax can't lead out of it. (Windows has no such names.)
+      if (process.platform !== "win32") expect(await runTool("git", { command: "status", path: ":/.env" })).not.toContain(" M ");
+
+      expect(needsConfirmation("git", { command: "diff" })).toBe(false);
+      expect(needsConfirmation("git", { command: "log", path: ".env" })).toBe(false);
+      for (const command of ["diff", "show", "blame"]) {
+        expect(needsConfirmation("git", { command, path: ".env" })).toBe(true);
+        expect(await runTool("git", { command, path: ".env" })).toContain("s3cret");
+      }
+    });
   });
 
   it("greps regardless of case when asked, and reads an empty path as the project root", async () => {

@@ -10,7 +10,7 @@ import Anthropic from "@anthropic-ai/sdk";
 // output trimmed, earlier tasks summarized), those blocks no longer match it: dropThinking
 // forgets them.
 
-export const DEFAULT_CLAUDE_MODEL = "claude-opus-5-5";
+export const DEFAULT_CLAUDE_MODEL = "claude-opus-5-6";
 
 // Beta features every request uses:
 // - server-side fallback: when the model declines a request for policy reasons, the API has its
@@ -18,18 +18,19 @@ export const DEFAULT_CLAUDE_MODEL = "claude-opus-5-5";
 // - thinking binding controls: thinking blocks that no longer match the conversation, after an
 //   edit the agent didn't account for, are dropped instead of failing the request.
 const BETAS = ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"];
+// For models that write notes between tool calls as thinking (see writesNotes): fills those in.
+const NOTES_BETA = "thinking-display-updates-2026-08-18";
 
 // The most a reply may take, thinking included, unless the model's limit is lower.
 const MAX_OUTPUT_TOKENS = 64_000;
 
-// How often a reply that broke off (a dropped connection, or tool input the SDK couldn't parse)
-// is asked for again. API errors are not: the SDK retries the ones worth retrying itself.
-const STREAM_RETRIES = 2;
+// How often a reply that broke off (see brokeOff) is asked for again.
+export const STREAM_RETRIES = 2;
 
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 // List prices in dollars per million tokens: [input, output, cache read], from Anthropic's
-// pricing in November 2026, to estimate what a task cost, since the API doesn't say. Writing to
+// pricing in December 2026, to estimate what a task cost, since the API doesn't say. Writing to
 // the cache (for 5 minutes) costs 1.25 times the input price.
 const PRICES = {
   "claude-fable-5-2": [8, 40, 0.2],
@@ -38,12 +39,14 @@ const PRICES = {
   "claude-mythos-5-1": [10, 50, 0.25],
   "claude-fable-5": [10, 50, 1],
   "claude-mythos-5": [10, 50, 1],
+  "claude-opus-5-6": [4, 20, 0.2],
   "claude-opus-5-5": [4, 20, 0.2],
   "claude-opus-5": [5, 25, 0.5],
   "claude-opus-4-8": [5, 25, 0.5],
   "claude-opus-4-7": [5, 25, 0.5],
   "claude-opus-4-6": [5, 25, 0.5],
   "claude-opus-4-5": [5, 25, 0.5],
+  "claude-sonnet-5-6": [2, 10, 0.1],
   "claude-sonnet-5-5": [2, 10, 0.1],
   "claude-sonnet-5": [2, 10, 0.2],
   "claude-sonnet-4-6": [3, 15, 0.3],
@@ -54,7 +57,7 @@ const PRICES = {
 // Claude Haiku 5.5 costs more for a prompt over 100k tokens.
 const LONG_PROMPT_PRICES = { "claude-haiku-5-5": { above: 100_000, prices: [0.5, 2.5, 0.05] } };
 
-/** Whether a model is one of the Claude API's, like claude-opus-5-5. */
+/** Whether a model is one of the Claude API's, like claude-opus-5-6. */
 export function isClaudeModel(model) {
   return /^claude-/i.test(model ?? "");
 }
@@ -83,9 +86,22 @@ export function thinksAdaptively(model, about = null) {
   return true; // Fable, Mythos, and the families after them
 }
 
+// Whether a model writes its notes between tool calls, on what it found and what it does next, as
+// thinking, which comes back empty unless asked for. The others write them as text.
+function writesNotes(model) {
+  const { family, number } = version(model) ?? {};
+  if (family === "opus" || family === "sonnet") return number >= 5.5;
+  return (family === "fable" && number >= 5) || (family === "mythos" && number >= 5.1);
+}
+
 function takesEffort(model, about, effort) {
   if (about?.effort) return Boolean(about.effort.supported && about.effort[effort]?.supported !== false);
   return thinksAdaptively(model, about);
+}
+
+/** The effort levels (see EFFORTS) a model takes, going by `about`, or before that has loaded, by its name. */
+export function claudeEfforts(model, about = null) {
+  return EFFORTS.filter((level) => takesEffort(model, about, level));
 }
 
 /**
@@ -228,6 +244,10 @@ export function claudeRequest({ model, messages, tools = [], toolChoice = null, 
   if (toolChoice === "none") request.tool_choice = { type: "none" };
   if (thinksAdaptively(model, about)) {
     request.thinking = { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } };
+    if (writesNotes(model)) {
+      request.thinking.display = "updates";
+      request.betas = [...BETAS, NOTES_BETA];
+    }
   }
   if (effort && takesEffort(model, about, effort)) request.output_config = { effort };
   return request;
@@ -281,7 +301,7 @@ function blocksToKeep(content) {
  * Streams a reply from Claude for `request` (see claudeRequest), and resolves to { message, stop,
  * refusal }: the reply as an assistant message for the conversation, and how it stopped: "done",
  * "cut_off" (at the output limit) or "refusal" (the model declined, and refusal.category may
- * say why). Its text goes to `onToken` as it comes. `onToolInput(call)` hears about a tool call
+ * say why). Its text, and its notes between tool calls, go to `onToken` as they come. `onToolInput(call)` hears about a tool call
  * as its arguments stream in, `onUsage(usage)` gets the token usage (with an estimated cost),
  * and `onNotice(notice)` hears { type: "retry", error } when the reply broke off and is asked
  * for again, and after the reply, { type: "fallback", from, to, category } if a model declined
@@ -290,14 +310,25 @@ function blocksToKeep(content) {
  */
 export async function streamClaudeReply({ client, request, signal, onToken, onToolInput, onUsage, onNotice }) {
   for (let attempt = 0; ; attempt++) {
+    let started = false;
     try {
-      return await streamOnce({ client, request, signal, onToken, onToolInput, onUsage, onNotice });
+      return await streamOnce({ client, request, signal, onStart: () => (started = true), onToken, onToolInput, onUsage, onNotice });
     } catch (error) {
       signal?.throwIfAborted();
-      if (error instanceof Anthropic.APIError || attempt >= STREAM_RETRIES) throw error;
+      // Until the reply starts, the SDK does the retrying, where it helps.
+      if (!started || !brokeOff(error) || attempt >= STREAM_RETRIES) throw error;
       onNotice?.({ type: "retry", error });
     }
   }
+}
+
+// Errors on the API's side that can come partway through a reply, and pass.
+const PASSING_ERRORS = new Set(["overloaded_error", "api_error", "timeout_error"]);
+
+// Whether a reply broke off along the way, so that asking again can help: the connection dropped,
+// the API failed, or the SDK couldn't parse tool input.
+function brokeOff(error) {
+  return !(error instanceof Anthropic.APIError) || error instanceof Anthropic.APIConnectionError || PASSING_ERRORS.has(error.type);
 }
 
 // A content block as plain JSON, to keep: without the SDK's own properties, and with tool input
@@ -318,15 +349,19 @@ function copyBlock(block) {
   return JSON.parse(JSON.stringify(copy));
 }
 
-async function streamOnce({ client, request, signal, onToken, onToolInput, onUsage, onNotice }) {
+async function streamOnce({ client, request, signal, onStart, onToken, onToolInput, onUsage, onNotice }) {
   const stream = client.beta.messages.stream(request, { signal });
-  const types = new Map(); // each content block's type, by index
+  stream.on("connect", onStart);
+  const wrote = new Set(); // the content blocks that had text, by index
   const calls = new Map(); // tool calls as their arguments stream in, by content block
   const handovers = []; // fallback notices, for after the reply, which carries on without a break
+  // Then thinking that has text is a note. Otherwise, some models summarize their reasoning in it.
+  const notes = request.thinking?.display === "updates";
   let text = "";
-  let paragraphBreak = false; // a text block ended, so another one starts a new paragraph
+  let paragraphBreak = false; // a block with text ended, so another one starts a new paragraph
 
-  const write = (token) => {
+  const write = (index, token) => {
+    wrote.add(index);
     if (paragraphBreak && text) {
       text += "\n\n";
       onToken?.("\n\n");
@@ -339,7 +374,6 @@ async function streamOnce({ client, request, signal, onToken, onToolInput, onUsa
   for await (const event of stream) {
     if (event.type === "content_block_start") {
       const block = event.content_block;
-      types.set(event.index, block.type);
       if (block.type === "tool_use") {
         const call = { function: { name: block.name, arguments: "" } };
         calls.set(event.index, call);
@@ -352,12 +386,14 @@ async function streamOnce({ client, request, signal, onToken, onToolInput, onUsa
     } else if (event.type === "content_block_delta") {
       const call = calls.get(event.index);
       if (event.delta.type === "text_delta" && event.delta.text) {
-        write(event.delta.text);
+        write(event.index, event.delta.text);
+      } else if (event.delta.type === "thinking_delta" && event.delta.thinking && notes) {
+        write(event.index, event.delta.thinking);
       } else if (event.delta.type === "input_json_delta" && call) {
         call.function.arguments += event.delta.partial_json;
         onToolInput?.(call);
       }
-    } else if (event.type === "content_block_stop" && types.get(event.index) === "text") {
+    } else if (event.type === "content_block_stop" && wrote.has(event.index)) {
       paragraphBreak = true;
     }
   }
@@ -389,15 +425,17 @@ async function streamOnce({ client, request, signal, onToken, onToolInput, onUsa
 }
 
 /**
- * Forgets the content blocks Claude's replies came with (see the top of this file), so that they
- * are sent back as text and tool calls only. For after the conversation was edited, when their
- * thinking no longer matches it. Returns how many replies had them.
+ * Forgets the content blocks Claude's replies came with (see the top of this file), and the
+ * reasoning that came with replies through OpenRouter (see collectStream in agent-core.mjs), so
+ * that they are sent back as text and tool calls only. For after the conversation was edited,
+ * when their thinking no longer matches it. Returns how many replies had them.
  */
 export function dropThinking(messages) {
   let count = 0;
   for (const message of messages) {
-    if (message.claude) {
+    if (message.claude || message.openrouter) {
       delete message.claude;
+      delete message.openrouter;
       count++;
     }
   }

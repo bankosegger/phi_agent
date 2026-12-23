@@ -1,4 +1,4 @@
-import { box, displayWidth, glyphs as defaultGlyphs, padEnd, rule, theme, truncateMiddle } from "./theme.mjs";
+import { box, displayWidth, glyphs as defaultGlyphs, onlyStyles, padEnd, rule, theme, truncateMiddle, visible } from "./theme.mjs";
 
 // What the CLI prints, as text: the banner, tool calls and what they show, the question before
 // one runs, the line after each task, and the help.
@@ -75,13 +75,16 @@ const INDENT = "  ";
 export function toolLabel(name) {
   if (TOOL_LABELS[name]) return TOOL_LABELS[name];
   const mcp = String(name).match(/^mcp__(.+?)__(.+)$/);
-  return mcp ? `${mcp[1]}/${mcp[2]}` : name;
+  return visible(mcp ? `${mcp[1]}/${mcp[2]}` : name);
 }
 
-/** A tool call's line, like "● Edit src/app.js". */
+/**
+ * A tool call's line, like "● Edit src/app.js". The lines after a command's first are indented to
+ * go under it, so that none of them looks like a call of its own.
+ */
 export function toolCallLine(name, summary, g = defaultGlyphs) {
   const label = toolLabel(name);
-  const text = summary ? ` ${summary}` : "";
+  const text = summary ? ` ${summary.replaceAll("\n", `\n${" ".repeat(displayWidth(`${g.tool} ${label} `))}`)}` : "";
   if (LOOKING_TOOLS.has(name)) return theme.muted(`${g.tool} ${label}${text}`);
   return `${theme.accent(g.tool)} ${theme.strong(label)}${text}`;
 }
@@ -110,6 +113,39 @@ export function detailLines(lines, g = defaultGlyphs) {
   });
 }
 
+// A line without an end is shown in parts of this many characters.
+const MAX_LINE = 100_000;
+
+/**
+ * Shows what a command prints as it comes: `write(text, name)` takes some of its "stdout" or
+ * "stderr", and `show(line)` gets each line of them once it is whole, as a terminal would leave
+ * it: progress that writes over itself with carriage returns ends as its last part, and colors
+ * end with the line. `end()` shows what is left.
+ */
+export function createLineWriter(show) {
+  const rest = { stdout: "", stderr: "" };
+  const showLine = (line) => {
+    const text = onlyStyles(line.split("\r").filter(Boolean).at(-1));
+    show(text.includes("\x1b[") ? `${text}\x1b[0m` : text);
+  };
+  return {
+    write(text, name) {
+      const lines = (rest[name] + text).split("\n");
+      rest[name] = lines.at(-1).length < MAX_LINE ? lines.pop() : "";
+      lines.forEach(showLine);
+    },
+    end() {
+      for (const line of Object.values(rest)) if (line) showLine(line);
+    },
+  };
+}
+
+/** The line above a changed file's diff (see previewFileChange), like "● src/app.js +3 -1". */
+export function changedFileLine({ path, note, added, removed }, g = defaultGlyphs) {
+  const counts = [added && theme.success(`+${added}`), removed && theme.danger(`-${removed}`)].filter(Boolean).join(" ");
+  return [theme.accent(g.tool), theme.strong(visible(path)), note && theme.muted(`(${note})`), counts].filter(Boolean).join(" ");
+}
+
 // A line under a tool call about how it went, like "○ Skipped".
 export function outcomeLine(text, { style = theme.muted, symbol } = {}) {
   return `${INDENT}${style(`${symbol ? `${symbol} ` : ""}${text}`)}`;
@@ -128,6 +164,7 @@ const QUESTIONS = {
   stop_process: () => "Stop this process?",
   // Files that may hold secrets.
   read_file: () => "Let the model read it?",
+  git: () => "Let the model read it?",
   grep: () => "Let the model search it?",
 };
 
@@ -143,20 +180,20 @@ export function ruleScope(rule) {
 
 /** A question for the user, like "  ? Delete this? y/N › ", with the answer to go after it. */
 export function questionLine(question, choices = "y/N") {
-  return `${INDENT}${theme.warning("?")} ${theme.strong(question)} ${theme.muted(choices)} ${theme.accent("›")} `;
+  return `${INDENT}${theme.warning("?")} ${theme.strong(visible(question))} ${theme.muted(visible(choices))} ${theme.accent("›")} `;
 }
 
 /**
- * The question before a tool call runs, offering "a" (always) when there is a rule to save.
+ * The question before a tool call runs, offering "a" (always) when there is a rule to save, and
+ * "v" when the preview above it was `cut` short. Anything else the user answers is for the model.
  * In a narrow terminal, the choices are only named, so that the answer fits on the line.
  */
-export function confirmPrompt(name, args, rule, g = defaultGlyphs, columns = 80) {
+export function confirmPrompt(name, args, rule, g = defaultGlyphs, columns = 80, { cut = false } = {}) {
   const question = QUESTIONS[name]?.(args) ?? `Run ${toolLabel(name)}?`;
-  const ask = (choices) => questionLine(question, choices);
-  if (!rule) return ask("y/N");
-  const full = ask(`y/N · a = always allow ${ruleScope(rule)}`);
+  const choices = ["y/N", rule && `a = always allow ${ruleScope(rule)}`, cut && "v = show all of it"].filter(Boolean);
+  const prompts = [[...choices, "or say why not"], choices].map((shown) => questionLine(question, shown.join(" · ")));
   // Room for the answer after it, too.
-  return displayWidth(full) + 4 <= lineWidth(columns) ? full : ask("y/N/a");
+  return prompts.find((prompt) => displayWidth(prompt) + 4 <= lineWidth(columns)) ?? questionLine(question, `y/N${rule ? "/a" : ""}${cut ? "/v" : ""}`);
 }
 
 /**
@@ -232,18 +269,21 @@ const COMMANDS = [
   ["/clear", "", "Start a new conversation"],
   ["/resume", "[n]", "List the saved conversations, or continue conversation n. /resume <words> finds them by their tasks; /resume delete <n> deletes one"],
   ["/compact", "", "Summarize the conversation so far, to free up the model's context"],
+  ["/diff", "[path]", "Show how the last task changed files; /diff all, how all of them since the agent started did; /diff <path>, how they changed one, in full"],
   ["/undo", "", "Revert the file changes of the last task (again for the task before)"],
   ["/plan", "", "Plan mode on or off: the agent only looks around and replies with a plan"],
-  ["/model", "[name]", "Show the model, or switch to another: an OpenRouter model, or a Claude model like claude-opus-5-5"],
+  ["/model", "[name]", "Show the model, or switch to another: an OpenRouter model, or a Claude model like claude-opus-5-6"],
+  ["/effort", "[level]", "Show how much the model thinks, or set it: low, medium, high, xhigh, max, or default"],
   ["/processes", "", "List the commands the agent left running in the background"],
   ["/stop", "<n|all>", "Stop background process n, or all of them"],
   ["/permissions", "", "List what runs without asking (/permissions remove <n> takes one back)"],
-  ["/mcp", "", "List the MCP servers and their tools"],
+  ["/mcp", "", "List the MCP servers and their tools. /mcp restart starts those that failed again; /mcp restart <name>, one of them"],
   ["/exit", "", "Quit (also /quit, or Ctrl+D)"],
 ];
 
 const KEYS = [
   ["Ctrl+C", "Cancel the task the agent is working on; at the prompt, clear what you typed, or quit"],
+  ["!command", "Run a shell command yourself, like !git status. Pasted commands ask first. The model sees its output with your next message"],
   ["Tab", "Complete commands, model names and file paths"],
   ["Up, Down", "Bring back what you entered before in this project"],
   ["Ctrl+R", "Search what you entered before: type part of it, Ctrl+R again for older, Enter to run it, Tab to edit it, Esc to go back"],
@@ -253,7 +293,7 @@ const TIPS = [
   "Messages you enter while the agent works run after the task. Pasted lines are sent together as one message. To type a message of several lines, end each line but the last with \\.",
   "Add your own commands: a prompt in .phi-agent/commands/<name>.md, in the project or in your home folder, runs with /<name>. $ARGUMENTS in it stands for what you write after the command.",
   "To show the model an image, put its path in your message (drag the file into the terminal), or @ and a project path, like @docs/mockup.png. @ a text file, like @src/app.js, and the model gets its content too (up to 100 KB; files that may hold secrets are left out).",
-  'At a confirmation, answer y (yes), n (no), or a (always): from then on, in this project, commands that start the same way run without asking, and so do pages from the same site, or the same file tool. Commands that chain others, and ones like rm, always ask.',
+  'At a confirmation, answer y (yes), n (no), or a (always): from then on, in this project, commands that start the same way run without asking, and so do pages from the same site, or the same file tool. Commands that chain others, and ones like rm, always ask. Anything else you answer, like "use pnpm instead", means no, and tells the model why. v shows all of a change that was cut short.',
 ];
 
 // Words of `text` in lines of at most `width` columns.
@@ -302,8 +342,8 @@ export function helpLines(columns, g = defaultGlyphs, custom = [], skipped = [])
     return [
       `${theme.strong(title)}  ${theme.muted(folder)}`,
       ...commands.flatMap(({ name, argumentHint, description, model }) => {
-        const shown = `${theme.accent(`/${name}`)}${argumentHint ? ` ${theme.muted(argumentHint)}` : ""}`;
-        return entry(shown, model ? `${description} (${model})`.trim() : description);
+        const shown = `${theme.accent(`/${name}`)}${argumentHint ? ` ${theme.muted(visible(argumentHint))}` : ""}`;
+        return entry(shown, visible(model ? `${description} (${model})`.trim() : description));
       }),
       "",
     ];
@@ -337,8 +377,8 @@ export function helpLines(columns, g = defaultGlyphs, custom = [], skipped = [])
  */
 export function commandLines({ name, description, prompt, model = null, argumentHint = null }, file) {
   const from = `from ${file}${model ? ` · runs with ${model}` : ""}`;
-  const shown = `${theme.accent(`/${name}`)}${argumentHint ? ` ${theme.muted(argumentHint)}` : ""}`;
-  return [shown + (description ? `  ${theme.muted(description)}` : ""), theme.muted(from), "", ...prompt.split("\n")];
+  const shown = `${theme.accent(`/${name}`)}${argumentHint ? ` ${theme.muted(visible(argumentHint))}` : ""}`;
+  return [shown + (description ? `  ${theme.muted(visible(description))}` : ""), theme.muted(visible(from)), "", ...prompt.split("\n").map((line) => visible(line))];
 }
 
 /** A line of markdown as plain text, for a preview: "## **Fixed** `add`" is "Fixed add". */

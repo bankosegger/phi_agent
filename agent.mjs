@@ -5,12 +5,13 @@ import OpenAI from "openai";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { stdout as output } from "node:process";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_MODEL,
   INSTRUCTIONS_FILE,
+  SKIPPED,
   USER_DIR,
   agentTurn,
   compactMessages,
@@ -18,31 +19,33 @@ import {
   readProjectInstructions,
   readUserInstructions,
 } from "./src/agent-core.mjs";
-import { FileChanges } from "./src/changes.mjs";
-import { DEFAULT_CLAUDE_MODEL, EFFORTS, dropThinking, fetchClaudeModels, isClaudeModel } from "./src/claude.mjs";
+import { FileChanges, combineChanges } from "./src/changes.mjs";
+import { DEFAULT_CLAUDE_MODEL, EFFORTS, claudeEfforts, dropThinking, fetchClaudeModels, isClaudeModel } from "./src/claude.mjs";
 import { USAGE, parseArgs } from "./src/cli-args.mjs";
-import { commandPath, commandTask, findCommand, isCommandLine, loadCommands, nearCommand } from "./src/commands.mjs";
+import { commandPath, commandTask, findCommand, isCommandLine, loadCommands, nearCommand, shellLine } from "./src/commands.mjs";
 import { ContextWindow, fetchModels, isOverflowError, modelInfo } from "./src/context.mjs";
 import { imagePart, imagePathsIn } from "./src/images.mjs";
 import { mentionParts } from "./src/mentions.mjs";
 import { createMarkdownWriter } from "./src/markdown.mjs";
 import { completeLine } from "./src/complete.mjs";
 import { createInput } from "./src/input.mjs";
-import { previewToolCall, previewToolResult } from "./src/preview.mjs";
-import { backgroundProcesses } from "./src/processes.mjs";
-import { PERMISSIONS_FILE, allows, loadRules, ruleFor, saveRules } from "./src/permissions.mjs";
+import { commandEnding, previewFileChange, previewToolCall, previewToolResult } from "./src/preview.mjs";
+import { backgroundProcesses, killCommands } from "./src/processes.mjs";
+import { OLD_PERMISSIONS_FILE, PERMISSIONS_FILE, allows, loadRules, oldRules, ruleFor, saveRules } from "./src/permissions.mjs";
 import { runInSandbox } from "./src/sandbox.mjs";
 import { loadSettings } from "./src/settings.mjs";
 import { commandStatus, fitLine, gitState, statusText } from "./src/statusline.mjs";
 import { McpServers } from "./src/mcp.mjs";
 import { deleteSession, listSessions, loadHistory, loadSession, newSessionFile, saveHistory, saveSession, searchSessions } from "./src/sessions.mjs";
 import { createStatus } from "./src/status.mjs";
-import { displayWidth, glyphs, hasColors, theme, truncateEnd } from "./src/theme.mjs";
-import { needsConfirmation } from "./src/tools.mjs";
+import { displayWidth, glyphs, hasColors, onlyStyles, plainText, theme, truncateEnd, visible } from "./src/theme.mjs";
+import { formatResult, needsConfirmation, runShell } from "./src/tools.mjs";
 import {
   banner,
+  changedFileLine,
   commandLines,
   confirmPrompt,
+  createLineWriter,
   detailLines,
   excerpt,
   formatDuration,
@@ -102,7 +105,7 @@ const HEADLESS = options.print || options.json; // --json implies --print
 const { settings, from: settingsFrom, files: settingsFiles, problems: settingsProblems } = loadSettings();
 
 // OpenRouter's key is for the models it has, like openai/gpt-4o-mini; Anthropic's for Claude
-// models through the Claude API, like claude-opus-5-5. Either will do, or both.
+// models through the Claude API, like claude-opus-5-6. Either will do, or both.
 if (!process.env.OPENROUTER_API_KEY && !process.env.ANTHROPIC_API_KEY) {
   console.error(
     theme.danger(
@@ -154,16 +157,20 @@ if (!IN_SANDBOX && sandboxRequested) {
   );
 }
 
+// The project folder, as the user knows it: in the sandbox, where it is at /workspace, the folder
+// it is on the host.
+const projectDir = IN_SANDBOX ? process.env.PHI_AGENT_HOST_PROJECT || process.cwd() : process.cwd();
+
 // What is wrong in the settings files, said once: by the agent in the sandbox, if there is one.
 for (const problem of settingsProblems) console.error(theme.warning(`${glyphs.warn} ${problem}`));
 
-// "effort" in a settings file, or EFFORT in .env: how much Claude models think through the Claude
-// API, from low to max. Unset, each model thinks as much as it does by default.
+// --effort, "effort" in a settings file, or EFFORT in .env: how much a model that takes a level
+// thinks, from low to max. Null for as much as each model does by itself. /effort changes it.
 const envEffort = EFFORTS.find((level) => level === process.env.EFFORT?.trim().toLowerCase()) ?? null;
-if (!settings.effort && process.env.EFFORT?.trim() && !envEffort) {
-  console.error(theme.warning(`${glyphs.warn} EFFORT=${process.env.EFFORT} isn't a level Claude knows (${EFFORTS.join(", ")}), so each model uses its default.`));
+if (!options.effort && !settings.effort && process.env.EFFORT?.trim() && !envEffort) {
+  console.error(theme.warning(`${glyphs.warn} EFFORT=${process.env.EFFORT} isn't a level (${EFFORTS.join(", ")}), so each model uses its default.`));
 }
-const effort = settings.effort ?? envEffort;
+let effort = options.effort ?? settings.effort ?? envEffort;
 
 // The MCP servers in the user's own settings (see mcp.mjs) start with the agent, in the
 // background; a task waits a while for them (see waitForMcp), so their tools are there.
@@ -171,7 +178,7 @@ const mcp = new McpServers(settings.mcpServers ?? {}, { cwd: process.cwd(), clie
 mcp.start();
 
 // For Tab completion.
-const COMMANDS = ["/help", "/clear", "/resume", "/compact", "/undo", "/plan", "/model", "/processes", "/stop", "/permissions", "/mcp", "/exit", "/quit"];
+const COMMANDS = ["/help", "/clear", "/resume", "/compact", "/diff", "/undo", "/plan", "/model", "/effort", "/processes", "/stop", "/permissions", "/mcp", "/exit", "/quit"];
 
 // The user's own slash commands (see commands.mjs), read afresh each time, so a command file
 // that was added or changed works at once.
@@ -182,12 +189,12 @@ function customCommands() {
 // Plan mode (/plan, or --plan): tasks only look around and end in a plan.
 let planMode = options.plan;
 
-// Background processes the model started end with the agent, however it ends. (Quitting
-// normally stops them before this.) On POSIX they have their own process group, so closing
-// the terminal wouldn't stop them otherwise. So do the MCP servers.
+// Commands, like the processes the model left running in the background, end with the agent,
+// however it ends. (Quitting normally stops them before this.) On POSIX they have their own
+// process group, so closing the terminal wouldn't stop them otherwise. So do the MCP servers.
 process.on("exit", () => {
-  backgroundProcesses.killAll();
-  mcp.close();
+  killCommands();
+  mcp.kill();
 });
 for (const [signal, code] of [
   ["SIGTERM", 143],
@@ -338,7 +345,7 @@ if (!HEADLESS) {
     completer: (line) =>
       completeLine(line, {
         commands: [...COMMANDS, ...[...customCommands().keys()].map((name) => `/${name}`)],
-        models: models ? [...models.keys()] : [],
+        choices: { "/model": models ? [...models.keys()] : [], "/effort": [...(effortLevels() ?? EFFORTS), "default"] },
       }),
     // A line ended with "\" goes on in the next one.
     continuationPrompt: `${theme.muted(glyphs.continued)} `,
@@ -380,11 +387,12 @@ function usageJson(usage) {
   return { requests: usage.requests, input_tokens: usage.input, output_tokens: usage.output, cached_tokens: usage.cached, cost: usage.cost, cost_estimated: usage.estimated };
 }
 
-// Prints a line of output, on its own line, in place of the spinner (which comes back after).
+// Prints a line of output, on its own line, in place of the spinner (which comes back after). What
+// it quotes, like an error or a file's name, can't change the terminal: only colors get through.
 function print(text = "") {
   status.erase();
   endLine();
-  messageOutput.write(`${text}\n`);
+  messageOutput.write(`${onlyStyles(text)}\n`);
 }
 
 function printLines(lines) {
@@ -403,7 +411,8 @@ function startBlock(kind) {
 }
 
 // Writes streamed text from the model: markdown, or with `style` (like a dimmed summary) as it is.
-function writeToken(token, style = null) {
+function writeToken(text, style = null) {
+  const token = plainText(text);
   status.stop();
   if (lastBlock !== "text") {
     // Blank tokens before the text starts would only push it down.
@@ -488,22 +497,25 @@ function showToolCall(name, args, { subagent = false } = {}) {
   toolStartedAt = Date.now();
 }
 
+// How a command ended (see commandEnding), or that it went well, and how long it took.
+function withDuration(ending) {
+  const ms = Date.now() - toolStartedAt;
+  const took = ms >= 100 ? formatDuration(ms) : null; // "0.0s" would say nothing
+  if (!ending) return { kind: "ok", text: took ?? "done" };
+  return ending.kind === "error" && took ? { ...ending, text: `${ending.text} · ${took}` } : ending;
+}
+
 function showToolResult(name, result, { subagent = false } = {}) {
   status.stop();
   if (subagent) return showHelperResult(name, result);
   const lines = previewToolResult(name, result);
   // A helper's report, and how much it took to find.
   if (name === "subagent" && result.status === "ok") lines.push({ kind: "ok", text: `${plural(helper.calls, "tool call")} · ${formatDuration(Date.now() - helper.startedAt)}` });
-  // A command says how long it took, and that it worked when it did. (A command started in the
-  // background ends with a note on how it is doing instead.)
+  // (A command started in the background ends with a note on how it is doing.)
   if (name === "shell" && result.status === "ok") {
-    const ms = Date.now() - toolStartedAt;
-    const took = ms >= 100 ? formatDuration(ms) : null; // "0.0s" would say nothing
-    const ending = lines.at(-1);
-    if (ending?.kind === "error") ending.text += took ? ` · ${took}` : "";
-    else if (ending?.kind !== "note") lines.push({ kind: "ok", text: took ?? "done" });
+    lines.push(withDuration(["error", "note"].includes(lines.at(-1)?.kind) ? lines.pop() : null));
   }
-  if (result.status === "skipped" && !HEADLESS) lines.push({ kind: "note", text: `${glyphs.skip} Skipped` });
+  if (result.status === "skipped" && !HEADLESS) lines.push({ kind: "note", text: `${glyphs.skip} Skipped${result.content === SKIPPED ? "" : ", and told the model why"}` });
   if (!lines.length) return;
   if (lastBlock === "tool") lastBlock = "details";
   printLines(detailLines(lines));
@@ -552,8 +564,21 @@ function bell() {
 // Tool calls allowed for good in this project (see permissions.mjs). A rule the user adds is
 // saved, or if it can't be, kept until the agent quits. The user's own settings can allow tool
 // calls in all their projects too ("allow" in ~/.phi-agent/settings.json).
-let rules = loadRules();
+let rules = loadRules(projectDir) ?? [];
 const settingsRules = settings.allow ?? [];
+
+// Uses `changed` as the project's rules from now on, and saves them. Returns why they couldn't be
+// saved, or null. The sandbox can't: nothing in it can change what runs without asking outside.
+function changeRules(changed) {
+  rules = changed;
+  if (IN_SANDBOX) return "the sandbox can't change your settings";
+  try {
+    saveRules(rules, projectDir);
+    return null;
+  } catch (error) {
+    return error.message;
+  }
+}
 
 function describeRule(rule) {
   if (rule.startsWith("shell: ")) return `commands that start with "${rule.slice(7)}" run`;
@@ -562,13 +587,25 @@ function describeRule(rule) {
 }
 
 function allowForGood(rule) {
-  rules = [...new Set([...rules, rule])];
-  try {
-    saveRules(rules);
-    printLines(detailLines([{ kind: "ok", text: `From now on, ${describeRule(rule)} without asking here.` }]));
-  } catch (error) {
-    print(outcomeLine(`Allowed until you quit: the rule couldn't be saved (${error.message}).`, { style: theme.warning, symbol: glyphs.warn }));
-  }
+  const problem = changeRules([...new Set([...rules, rule])]);
+  if (problem) print(outcomeLine(`Allowed until you quit: the rule couldn't be saved (${problem}).`, { style: theme.warning, symbol: glyphs.warn }));
+  else printLines(detailLines([{ kind: "ok", text: `From now on, ${describeRule(rule)} without asking here.` }]));
+}
+
+// Rules used to be saved in the project, where anyone who can commit to it, or a command run in it,
+// could add some. If there are any, the user says once whether they are theirs.
+async function adoptOldRules() {
+  const found = oldRules();
+  if (!found.length || IN_SANDBOX || loadRules(projectDir)) return;
+  print(warning(`This project's ${OLD_PERMISSIONS_FILE} lets these through without asking:`));
+  printLines(found.map((rule) => `  ${theme.muted(glyphs.bullet)} ${visible(describeRule(rule))}`));
+  print(info("  It no longer counts, since anyone can commit that file: rules are kept in your home folder now."));
+  if (!process.stdin.isTTY) return;
+  const keep = await askYesNo("Did you allow these yourself, and want to keep them?");
+  const problem = changeRules(keep ? found : []);
+  if (problem) print(warning(`This couldn't be saved: ${problem}`));
+  else print(info(keep ? `Saved in ${PERMISSIONS_FILE}. /permissions lists them.` : "Then the agent asks again."));
+  print();
 }
 
 async function confirmTool(name, args, signal) {
@@ -585,14 +622,39 @@ async function confirmTool(name, args, signal) {
   if (Date.now() - taskStartedAt >= BELL_AFTER_CONFIRM_MS) bell();
   status.stop();
   endLine();
-  const answer = (await userInput.ask(confirmPrompt(name, args, rule, glyphs, output.columns), signal))?.trim().toLowerCase();
-  if (lastBlock === "tool") lastBlock = "details";
-
-  if (rule && (answer === "a" || answer === "always")) {
-    allowForGood(rule);
-    return true;
+  let { cut = false } = previewToolCall(name, args);
+  for (;;) {
+    const said = (await userInput.ask(confirmPrompt(name, args, rule, glyphs, output.columns, { cut }), signal))?.trim() ?? "";
+    if (lastBlock === "tool") lastBlock = "details";
+    const answer = said.toLowerCase();
+    if (answer === "y" || answer === "yes") return true;
+    if (["", "n", "no"].includes(answer)) return false;
+    if (answer === "a" || answer === "always") {
+      if (rule) {
+        allowForGood(rule);
+        return true;
+      }
+      print(outcomeLine("This always asks: answer y to let it through once."));
+    } else if (answer === "v") {
+      if (cut) printLines(detailLines(previewToolCall(name, args, { full: true }).lines));
+      else print(outcomeLine("That is all of it."));
+      cut = false;
+    } else {
+      return said;
+    }
   }
-  return answer === "y" || answer === "yes";
+}
+
+// Asks the user something outside a task. Ctrl+C says no, rather than quitting the agent.
+async function askYesNo(question, choices = "y/N") {
+  const controller = new AbortController();
+  activeTask = controller;
+  try {
+    const answer = await userInput.ask(questionLine(question, choices), controller.signal);
+    return /^y(es)?$/i.test(answer?.trim() ?? "");
+  } finally {
+    activeTask = null;
+  }
 }
 
 // /permissions lists what runs without asking; /permissions remove <n> takes a rule back.
@@ -604,9 +666,8 @@ function permissions(argument) {
       print(warning(`There's no rule ${remove[1]}. /permissions lists them.`));
       return;
     }
-    rules = rules.filter((other) => other !== rule);
-    saveRules(rules);
-    print(info(`Removed: ${describeRule(rule)} without asking.`));
+    const problem = changeRules(rules.filter((other) => other !== rule));
+    print(problem ? warning(`Removed until you quit: the rules couldn't be saved (${problem}).`) : info(`Removed: ${describeRule(rule)} without asking.`));
     return;
   }
   if (argument) {
@@ -801,7 +862,7 @@ async function runTask(task, { title = task, model: taskModel = model } = {}) {
   if (changed.length) {
     undoStack.push(changes);
     startBlock("info");
-    print(info(`Changed ${nameList(changed)} · /undo to revert`));
+    print(info(`Changed ${nameList(changed)} · /diff shows how, /undo reverts`));
   }
   if (saved.length) {
     startBlock("info");
@@ -810,6 +871,29 @@ async function runTask(task, { title = task, model: taskModel = model } = {}) {
   showFooter(usage, taskStartedAt);
   saveConversation(title);
   if (Date.now() - taskStartedAt >= BELL_AFTER_TASK_MS) bell();
+}
+
+// /diff: how the last task changed files. /diff all: how all of them since the agent started did,
+// taken together. /diff <path>: how they changed a file (or those in a folder), all of it.
+function showDiff(argument) {
+  if (!undoStack.length) {
+    print(info("The agent hasn't changed any files yet. (What its commands change doesn't show here: git diff does.)"));
+    return;
+  }
+  const all = argument.toLowerCase() === "all";
+  const path = all || !argument ? "" : relative(process.cwd(), resolve(argument.replace(/^@/, ""))).replaceAll("\\", "/");
+  const files = combineChanges(all || path ? undoStack : undoStack.slice(-1)).filter((file) => !path || file.path === path || file.path.startsWith(`${path}/`));
+  if (!files.length) {
+    print(info(path ? `The agent hasn't changed ${path}.` : "Taken together, the changes come to nothing."));
+    return;
+  }
+  const changes = files.map((file) => previewFileChange(file, { full: Boolean(path) }));
+  for (const [index, change] of changes.entries()) {
+    if (index) print();
+    print(changedFileLine(change));
+    printLines(detailLines(change.lines));
+  }
+  if (changes.some(({ cut }) => cut)) print(info("/diff <path> shows all of a file's changes."));
 }
 
 const UNDO_RESULTS = {
@@ -877,11 +961,27 @@ async function compact() {
   showFooter(usage, startedAt);
 }
 
-// /mcp: the MCP servers, how each is doing, and the tools of those that run.
-function showMcp() {
+// /mcp: the MCP servers, how each is doing, and the tools of those that run. /mcp restart <name>
+// starts one afresh; without a name, those that failed.
+async function mcpServers(argument) {
   if (!mcp.servers.length) {
     print(info('No MCP servers. Add them to "mcpServers" in your own ~/.phi-agent/settings.json; the README says how.'));
     return;
+  }
+  const [action, name] = argument.split(/\s+/);
+  if (action && action.toLowerCase() !== "restart") {
+    print(warning("/mcp lists the servers; /mcp restart <name> starts one afresh."));
+    return;
+  }
+  if (action) {
+    const chosen = [...mcp.servers.keys()].filter((index) => (name ? mcp.servers[index].name === name : mcp.servers[index].state === "failed"));
+    if (!chosen.length) {
+      print(name ? warning(`There's no MCP server ${name}. /mcp lists them.`) : info("None of them failed. /mcp restart <name> starts one afresh."));
+      return;
+    }
+    if (status.enabled) status.set(`Starting ${chosen.length === 1 ? mcp.servers[chosen[0]].name : "the MCP servers"}`);
+    await Promise.all(chosen.map((index) => mcp.restart(index)));
+    status.stop();
   }
   print(theme.strong("MCP servers"));
   const width = lineWidth(output.columns);
@@ -892,8 +992,13 @@ function showMcp() {
         : server.state === "starting"
           ? info("starting…")
           : theme.danger(`${glyphs.fail} ${server.error?.message ?? server.state}`);
-    print(truncateEnd(`  ${theme.accent(server.name)}  ${state}`, width));
-    if (server.state === "ready" && server.tools.length) print(info(truncateEnd(`     ${nameList(server.tools.map((tool) => tool.name), 8)}`, width)));
+    const { url } = server.config;
+    // Without what follows a "?", which may hold a token.
+    const address = url && server.state !== "failed" ? info(`  ${url.split(/[?#]/)[0]}`) : "";
+    print(truncateEnd(`  ${theme.accent(server.name)}  ${state}${address}`, width));
+    if (server.state !== "ready") continue;
+    if (server.tools.length) print(info(truncateEnd(`     ${nameList(server.tools.map((tool) => tool.name), 8)}`, width)));
+    for (const { name, why } of server.leftOut) print(info(truncateEnd(`     without ${name}: ${why}`, width)));
   }
   print(info("Their tools ask before they run; answer a to allow one for good. The model sees them as mcp__<server>__<tool>."));
 }
@@ -948,7 +1053,38 @@ function modelDetails() {
   const details = [isClaudeModel(model) ? "Claude API" : "OpenRouter"];
   if (about?.contextLength) details.push(`${formatTokens(about.contextLength)} tokens of context`);
   if (about?.images != null) details.push(about.images ? "sees images" : "text only");
+  if (effortInUse()) details.push(`${effort} effort`);
   return details.join(" · ");
+}
+
+// The effort levels a model takes: none for one that has no say in it, and null for an OpenRouter
+// model while the list isn't in.
+function effortLevels(name = model) {
+  const about = aboutModel(name);
+  if (isClaudeModel(name)) return claudeEfforts(name, about);
+  return about ? (about.efforts ?? []) : null;
+}
+
+// The level set for the model in use, unless it doesn't take that.
+function effortInUse() {
+  return (effortLevels()?.includes(effort) ?? true) ? effort : null;
+}
+
+// /effort: how much the model thinks. /effort <level> sets it, until the agent quits.
+function changeEffort(argument) {
+  const level = argument.toLowerCase();
+  if (level && level !== "default" && !EFFORTS.includes(level)) {
+    print(warning(`${argument} isn't a level. There are ${EFFORTS.join(", ")}, and default, for the model's own.`));
+    return;
+  }
+  if (level) effort = level === "default" ? null : level;
+  const now = theme.strong(effort ?? "the model's own");
+  print(level ? `${theme.success(glyphs.ok)} Effort from the next task on: ${now}` : `${theme.accent(glyphs.tool)} Effort: ${now}`);
+
+  const levels = effortLevels();
+  if (levels && !levels.length) print(info(`${model} takes no level, so this is for other models.`));
+  else if (effort && !effortInUse()) print(warning(`${model} takes ${levels.join(", ")}: with another, it thinks as much as it does by itself.`));
+  else if (!level) print(info(`Set it with /effort <level>: ${(levels ?? EFFORTS).join(", ")}, or default. "effort" in a settings file sets it for good.`));
 }
 
 // Warnings about a model (by default, the one in use): one its list doesn't have, or one that
@@ -1087,16 +1223,7 @@ async function deleteConversation(argument) {
     return;
   }
 
-  // Ctrl+C at the question says no, rather than quitting the agent.
-  const controller = new AbortController();
-  activeTask = controller;
-  let answer;
-  try {
-    answer = await userInput.ask(questionLine(`Delete "${title}"?`, `${when(chosen.updated)} · ${plural(chosen.tasks ?? 0, "task")} · y/N`), controller.signal);
-  } finally {
-    activeTask = null;
-  }
-  if (!/^y(es)?$/i.test(answer?.trim() ?? "")) {
+  if (!(await askYesNo(`Delete "${title}"?`, `${when(chosen.updated)} · ${plural(chosen.tasks ?? 0, "task")} · y/N`))) {
     print(info("Kept it."));
     return;
   }
@@ -1139,19 +1266,23 @@ async function runCommand(line) {
         : `${theme.success("Plan mode off:")} ${info("the agent can make changes again (they still ask first).")}`,
     );
   } else if (command === "/mcp") {
-    showMcp();
+    await mcpServers(argument);
   } else if (command === "/processes") {
     showProcesses();
   } else if (command === "/stop") {
     await stopProcesses(argument);
   } else if (command === "/compact") {
     await compact();
+  } else if (command === "/diff") {
+    showDiff(argument);
   } else if (command === "/undo") {
     undo();
   } else if (command === "/model" && argument) {
     switchModel(argument);
   } else if (command === "/model") {
     showModel();
+  } else if (command === "/effort") {
+    changeEffort(argument);
   } else {
     const near = nearCommand(command.slice(1), [...COMMANDS.map((name) => name.slice(1)), ...customCommands().keys()]);
     print(warning(`Unknown command ${command}.${near ? ` Did you mean /${near}?` : " Type /help for commands."}`));
@@ -1162,8 +1293,6 @@ async function runCommand(line) {
 }
 
 const following = newConversation();
-// In the sandbox, the project is at /workspace; show the folder it is on the host.
-const projectDir = IN_SANDBOX ? process.env.PHI_AGENT_HOST_PROJECT || process.cwd() : process.cwd();
 
 // The project folder as the banner shows it: in the home folder, from ~.
 function shownPath(path) {
@@ -1272,7 +1401,9 @@ async function runPrint() {
     if (options.json) {
       output.write(`${JSON.stringify({ ok: true, reply, task: entered, model, usage: usageJson(usage), changes: changes.paths, elapsed_ms: Date.now() - startedAt })}\n`);
     } else if (reply) {
-      output.write(reply.endsWith("\n") ? reply : `${reply}\n`);
+      // A script gets the reply as it is; a terminal, without what could change it.
+      const text = output.isTTY ? plainText(reply) : reply;
+      output.write(text.endsWith("\n") ? text : `${text}\n`);
     }
   } catch (error) {
     showError(error, controller.signal);
@@ -1296,6 +1427,40 @@ async function runPrint() {
 function prompt() {
   const mark = theme.accent(theme.strong(glyphs.prompt));
   return planMode ? `${theme.plan("plan")} ${mark} ` : `${mark} `;
+}
+
+// "!npm test": a shell command the user runs. A typed command needs no confirmation; pasted or
+// piped text does, since it may not be what the user meant to execute. Its output goes to the model.
+async function runOwnCommand(cmd, pasted = false) {
+  if (!cmd) {
+    print(warning("Write a command after the !, like !git status."));
+    return;
+  }
+  // Pasted text can start with a ! too.
+  const count = cmd.split("\n").length;
+  if ((pasted || count > 1) && !(await askYesNo(count > 1 ? `Run these ${count} lines in the shell?` : "Run this pasted command in the shell?"))) return;
+
+  const controller = new AbortController();
+  const lines = createLineWriter(print);
+  activeTask = controller;
+  showActivity({ type: "running", name: "shell" });
+  const result = await runShell(cmd, { signal: controller.signal, onOutput: lines.write });
+  activeTask = null;
+  status.stop();
+  lines.end();
+
+  const content = formatResult(result);
+  printLines(detailLines([withDuration(commandEnding(content.split("\n").at(-1)))]));
+  // The output is a part of its own, like an attachment, so /resume's search leaves it out.
+  messages.push({
+    role: "user",
+    content: [
+      { type: "text", text: `(I ran a command in the shell myself: ${cmd})` },
+      { type: "text", text: content },
+    ],
+  });
+  if (session) saveConversation();
+  if (Date.now() - toolStartedAt >= BELL_AFTER_TASK_MS) bell();
 }
 
 // Runs what the user entered: a command, one of their own commands, or a task. Resolves to
@@ -1336,6 +1501,7 @@ function statusInfo(git) {
   return {
     version: VERSION,
     model,
+    effort: effortInUse(),
     project: projectDir,
     git,
     plan: planMode,
@@ -1357,7 +1523,7 @@ async function showStatusLine() {
     if (line) print(fitLine(line, width));
     return;
   }
-  print(theme.muted(fitLine(statusText({ model, git, plan: planMode, sandbox: IN_SANDBOX, yes: options.yes }), width)));
+  print(theme.muted(fitLine(statusText({ model, effort: effortInUse(), git, plan: planMode, sandbox: IN_SANDBOX, yes: options.yes }), width)));
 }
 
 async function runInteractive() {
@@ -1369,6 +1535,7 @@ async function runInteractive() {
   );
   if (continued) showResumed(continued);
   print();
+  await adoptOldRules();
 
   let going = true;
   if (firstTask) {
@@ -1383,11 +1550,18 @@ async function runInteractive() {
     statusDue = false;
     const text = await userInput.next(prompt());
     if (text == null) break;
+    const pasted = userInput.wasPasted;
     const line = text.trim();
-    if (line) {
+    if (!line) continue;
+    // Only here: a task given as an argument may be text from elsewhere, and isn't run in the shell.
+    const command = shellLine(line);
+    if (command == null) {
       going = await handleInput(line);
-      statusDue = true;
+    } else {
+      await runOwnCommand(command, pasted);
+      print();
     }
+    statusDue = true;
   }
 
   const stopped = await backgroundProcesses.stopAll();
@@ -1403,5 +1577,5 @@ try {
   }
 } finally {
   // The MCP servers' pipes would keep the agent from ending.
-  mcp.close();
+  await mcp.close();
 }

@@ -3,23 +3,44 @@ import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 import { pathToFileURL } from "node:url";
+import { HttpTransport, headerParameters, requestHeaders } from "./mcp-http.mjs";
 import { commandEnv, killProcessTree } from "./processes.mjs";
 
-// MCP (the Model Context Protocol) servers give the model more tools: a server is a program the
-// agent starts, which lists its tools and runs them when asked, in JSON-RPC messages, a line
-// each, on its input and output. The servers are in the user's own settings:
+// MCP (the Model Context Protocol) servers give the model more tools: a server lists its tools and
+// runs them when asked, in JSON-RPC messages. It is a program the agent starts, or it is at a URL
+// (see mcp-http.mjs). The servers are in the user's own settings:
 //
-//   "mcpServers": { "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": { "GITHUB_TOKEN": "…" } } }
+//   "mcpServers": {
+//     "playwright": { "command": "npx", "args": ["-y", "@playwright/mcp"], "env": { "DEBUG": "pw:mcp" } },
+//     "github": { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" } }
+//   }
 //
 // Their tools are offered to the model as mcp__<server>__<tool>.
 
+// The protocol's version for `initialize`, and the one that did away with it.
 export const PROTOCOL_VERSION = "2025-06-18";
+export const MODERN_VERSION = "2026-07-28";
+const META = "io.modelcontextprotocol/";
+const HEADER_MISMATCH = -32020;
+const UNSUPPORTED_VERSION = -32022;
+
 const START_TIMEOUT_MS = 30_000; // to start and list the tools: npx may download the server first
 const CALL_TIMEOUT_MS = 600_000;
+const STOP_WAIT_MS = 2000; // for a program to end by itself, then when told to
+const KILL_WAIT_MS = 1000;
+const MAX_CALLS_AGAIN = 10;
 const MAX_RESULT_CHARS = 20_000;
 const MAX_DESCRIPTION = 1000;
-const KEPT_ERROR_LINES = 20;
+const KEPT_LOG_LINES = 20;
 const TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/;
+
+const jsonRpc = (message) => ({ jsonrpc: "2.0", ...message });
+
+const unsupported = (versions) => new Error(`it only speaks other versions of MCP${versions?.length ? ` (${versions.join(", ")})` : ""}`);
+
+// Whether a request failed because the server wouldn't take it, rather than on the way to it, or
+// for want of a login.
+const isRefusal = ({ code, status }) => code != null || (status >= 400 && status < 500 && ![401, 403, 407, 408, 429].includes(status));
 
 // --- Starting a server ---
 
@@ -60,7 +81,7 @@ export function cmdArgument(arg, shim = false) {
  */
 export function serverSpawn({ command, args = [], env = {} }, { cwd = process.cwd(), platform = process.platform, baseEnv = commandEnv() } = {}) {
   const environment = { ...baseEnv, ...env };
-  const options = { cwd, env: environment, stdio: ["pipe", "pipe", "pipe"], windowsHide: true };
+  const options = { cwd, env: environment, stdio: ["pipe", "pipe", "pipe"], windowsHide: true, detached: platform !== "win32" }; // see killProcessTree
   if (platform !== "win32") return { command, args, options };
   const file = findOnPath(command, environment) ?? command;
   if (!/\.(cmd|bat)$/i.test(file)) return { command: file, args, options };
@@ -122,14 +143,104 @@ export function toolResult(result) {
   return parts.length ? { content, parts } : { content };
 }
 
+// --- A program's messages ---
+
+const isMessage = (value) => typeof value === "object" && value !== null;
+
+/**
+ * A connection to an MCP server that is a program: starting it is the connection, and a message is
+ * a line of JSON on its input or output. `onMessage` gets each message from the server, and
+ * `onEnd` why it ended, whenever that is.
+ */
+class ProgramTransport {
+  constructor(config, { cwd, baseEnv, onMessage, onEnd }) {
+    const { command, args, options } = serverSpawn(config, { cwd, ...(baseEnv && { baseEnv }) });
+    this.log = []; // the last lines it wrote that aren't messages, to say why it failed
+    this.stopping = null;
+    this.child = spawn(command, args, options);
+    let buffered = "";
+    this.child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      buffered += chunk;
+      let end;
+      while ((end = buffered.indexOf("\n")) >= 0) {
+        const line = buffered.slice(0, end).trim();
+        buffered = buffered.slice(end + 1);
+        let message;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          // a line of its log, or an empty one
+        }
+        if (isMessage(message)) onMessage(message);
+        else this.#keep(line);
+      }
+    });
+    this.child.stderr.setEncoding("utf8").on("data", (chunk) => chunk.split(/\r?\n/).forEach((line) => this.#keep(line)));
+    this.child.stdin.on("error", () => {}); // a server that ended: the exit says so
+    this.ended = new Promise((resolve) => this.child.once("exit", resolve).once("error", resolve));
+    this.child.on("error", onEnd);
+    // "close" rather than "exit": what the server wrote before it ended has been read by then.
+    this.child.on("close", (code, signal) => {
+      const why = this.log.at(-1);
+      onEnd(new Error(`it exited${code != null ? ` with code ${code}` : ` (${signal})`}${why ? `: ${why}` : ""}`));
+    });
+  }
+
+  #keep(line) {
+    if (line.trim()) this.log = [...this.log, line].slice(-KEPT_LOG_LINES);
+  }
+
+  get running() {
+    return this.child.pid != null && this.child.exitCode == null && this.child.signalCode == null;
+  }
+
+  async send(message) {
+    if (!this.child.stdin.writable) throw new Error("it isn't running");
+    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  /** Asks the program to end by closing its input, and makes it if it doesn't. */
+  close() {
+    this.stopping ??= this.#stop();
+    return this.stopping;
+  }
+
+  async #stop() {
+    const endsWithin = (ms) => {
+      let timer;
+      return Promise.race([this.ended.then(() => true), new Promise((resolve) => (timer = setTimeout(resolve, ms, false)))]).finally(() => clearTimeout(timer));
+    };
+    this.child.stdin.end();
+    let ended = await endsWithin(STOP_WAIT_MS);
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+      if (ended) break;
+      killProcessTree(this.child, signal);
+      ended = await endsWithin(KILL_WAIT_MS);
+    }
+    // Something it started may still hold these open, which would keep the agent from ending.
+    this.child.stdout.destroy();
+    this.child.stderr.destroy();
+  }
+
+  /** Ends the program at once. */
+  kill() {
+    if (this.running) killProcessTree(this.child);
+  }
+}
+
 // --- A server ---
 
 /**
- * A connection to one MCP server, by its name in the settings and its { command, args, env }.
- * state is "starting", "ready", "failed" (with `error`) or "closed". `tools` are the server's,
- * as the server lists them.
+ * A connection to one MCP server, by its name in the settings and its { command, args, env } or
+ * { url, headers }. state is "starting", "ready", "failed" (with `error`) or "closed". `tools` are
+ * the server's, as the server lists them; `leftOut` those it can't offer, as { name, why }.
  */
 export class McpServer {
+  #transport = null;
+  #pending = new Map();
+  #nextId = 1;
+  #introducing = null;
+
   constructor(name, config, { cwd = process.cwd(), clientVersion = "1.0.0", baseEnv } = {}) {
     this.name = name;
     this.config = config;
@@ -139,97 +250,92 @@ export class McpServer {
     this.state = "starting";
     this.error = null;
     this.tools = [];
+    this.leftOut = [];
     this.serverInfo = null;
-    this.errorLines = []; // the last lines it wrote to stderr, to say why it failed
-    this.pending = new Map();
-    this.nextId = 1;
-    this.child = null;
+    this.version = null; // of the protocol, as agreed with the server
     this.onToolsChanged = null;
   }
 
-  /** Starts the server, introduces the agent, and lists its tools. Never rejects: see `state`. */
+  /** Connects to the server, introduces the agent, and lists its tools. Never rejects: see `state`. */
   async start({ timeoutMs = START_TIMEOUT_MS } = {}) {
+    const onMessage = (message) => this.#receive(message);
     try {
-      const { command, args, options } = serverSpawn(this.config, { cwd: this.cwd, ...(this.baseEnv && { baseEnv: this.baseEnv }) });
-      this.child = spawn(command, args, options);
-      this.#listen();
+      this.#transport = this.config.url
+        ? new HttpTransport(this.config, { onMessage })
+        : new ProgramTransport(this.config, { cwd: this.cwd, baseEnv: this.baseEnv, onMessage, onEnd: (error) => this.#fail(error) });
       const deadline = AbortSignal.timeout(timeoutMs);
-      const init = await this.request(
-        "initialize",
-        { protocolVersion: PROTOCOL_VERSION, capabilities: { roots: { listChanged: false } }, clientInfo: { name: "phi-agent", version: this.clientVersion } },
-        { signal: deadline },
-      );
-      this.serverInfo = init?.serverInfo ?? null;
-      this.notify("notifications/initialized");
-      this.tools = await this.#listTools(deadline);
-      this.state = "ready";
+      await this.#introduce(deadline);
+      await this.#listTools(deadline);
+      if (this.state === "starting") this.state = "ready";
     } catch (error) {
-      this.#fail(error.name === "TimeoutError" ? new Error(`it didn't start within ${Math.round(timeoutMs / 1000)}s`) : error);
+      this.#fail(error.name === "TimeoutError" ? new Error(`it didn't ${this.config.url ? "answer" : "start"} within ${Math.round(timeoutMs / 1000)}s`) : error);
     }
     return this;
   }
 
-  #listen() {
-    let buffered = "";
-    this.child.stdout.setEncoding("utf8").on("data", (chunk) => {
-      buffered += chunk;
-      let end;
-      while ((end = buffered.indexOf("\n")) >= 0) {
-        const line = buffered.slice(0, end).trim();
-        buffered = buffered.slice(end + 1);
-        if (line) this.#receive(line);
-      }
-    });
-    this.child.stderr.setEncoding("utf8").on("data", (chunk) => {
-      const lines = chunk.split(/\r?\n/).filter((line) => line.trim());
-      this.errorLines = [...this.errorLines, ...lines].slice(-KEPT_ERROR_LINES);
-    });
-    this.child.stdin.on("error", () => {}); // a server that ended: the exit says so
-    this.child.on("error", (error) => this.#fail(error));
-    // "close" rather than "exit": what the server wrote before it ended has been read by then.
-    this.child.on("close", (code, signal) => {
-      if (this.state === "closed") return;
-      const why = this.errorLines.at(-1);
-      this.#fail(new Error(`it exited${code != null ? ` with code ${code}` : ` (${signal})`}${why ? `: ${why}` : ""}`));
-    });
+  // Since 2026-07-28 there's nothing to agree on before the first request, only a question a client
+  // may ask (server/discover). `initialize`, which came before that, still goes first: most servers
+  // know it, and some of those never answer what they don't know. A server that doesn't know it
+  // refuses it, and gets asked the question.
+  async #introduce(signal) {
+    this.version = null;
+    let refusal;
+    try {
+      const params = { protocolVersion: PROTOCOL_VERSION, capabilities: { roots: { listChanged: false } }, clientInfo: this.#clientInfo };
+      const { serverInfo, protocolVersion } = (await this.#ask("initialize", params, { signal })) ?? {};
+      this.serverInfo = serverInfo ?? null;
+      this.version = this.#transport.version = protocolVersion ?? PROTOCOL_VERSION;
+      await this.#transport.send(jsonRpc({ method: "notifications/initialized" }), { signal }).catch((error) => {
+        if (!isRefusal(error)) throw error; // one that won't be told may still answer the rest
+      });
+      return;
+    } catch (error) {
+      if (this.version || !isRefusal(error)) throw error;
+      refusal = error;
+    }
+    this.version = this.#transport.version = MODERN_VERSION;
+    try {
+      const { supportedVersions, _meta } = (await this.#ask("server/discover", {}, { signal })) ?? {};
+      if (Array.isArray(supportedVersions) && !supportedVersions.includes(MODERN_VERSION)) throw unsupported(supportedVersions);
+      this.serverInfo = _meta?.[`${META}serverInfo`] ?? null;
+    } catch (error) {
+      if (error.code === UNSUPPORTED_VERSION) throw unsupported(error.data?.supported);
+      // What an older server says to a question it doesn't know wouldn't explain anything.
+      throw isRefusal(error) && !(error.code <= HEADER_MISMATCH && error.code > -32100) ? refusal : error;
+    }
+  }
+
+  get #clientInfo() {
+    return { name: "phi-agent", version: this.clientVersion };
+  }
+
+  get #modern() {
+    return this.version === MODERN_VERSION;
   }
 
   #fail(error) {
     if (this.state === "failed" || this.state === "closed") return;
     this.state = "failed";
     this.error = error;
-    for (const { reject } of this.pending.values()) reject(error);
-    this.pending.clear();
-    if (this.child && this.child.exitCode == null) killProcessTree(this.child);
+    this.#rejectAll(error);
+    this.#transport?.close();
   }
 
-  #send(message) {
-    if (!this.child?.stdin.writable) throw new Error(`the ${this.name} server isn't running`);
-    this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  #rejectAll(error) {
+    for (const { reject } of this.#pending.values()) reject(error);
+    this.#pending.clear();
   }
 
-  #receive(line) {
-    let message;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      this.errorLines = [...this.errorLines, line].slice(-KEPT_ERROR_LINES); // not a message: a log line
-      return;
-    }
+  #receive(message) {
     if (message.id != null && !message.method) {
-      const waiting = this.pending.get(message.id);
-      if (!waiting) return;
-      this.pending.delete(message.id);
-      if (message.error) waiting.reject(new Error(message.error.message || `error ${message.error.code}`));
-      else waiting.resolve(message.result);
+      const waiting = this.#pending.get(message.id);
+      if (message.error) waiting?.reject(Object.assign(new Error(message.error.message || `error ${message.error.code}`), { code: message.error.code, data: message.error.data }));
+      else waiting?.resolve(message.result);
     } else if (message.method && message.id != null) {
       this.#answer(message);
     } else if (message.method === "notifications/tools/list_changed" && this.state === "ready") {
-      this.#listTools().then(
-        (tools) => {
-          this.tools = tools;
-          this.onToolsChanged?.(this);
-        },
+      this.#listTools(AbortSignal.timeout(START_TIMEOUT_MS)).then(
+        () => this.onToolsChanged?.(this),
         () => {},
       );
     }
@@ -238,57 +344,101 @@ export class McpServer {
   // The server's requests to the agent: it answers pings, and gives the project folder as the
   // root the server works in. It can't do the rest, like sampling.
   #answer({ id, method }) {
-    try {
-      if (method === "ping") this.#send({ id, result: {} });
-      else if (method === "roots/list") this.#send({ id, result: { roots: [{ uri: pathToFileURL(this.cwd).href, name: "project" }] } });
-      else this.#send({ id, error: { code: -32601, message: `the agent doesn't do ${method}` } });
-    } catch {
-      // the server ended
-    }
+    if (this.#modern) return; // where servers have none, and clients send no answers
+    const answer =
+      method === "ping"
+        ? { result: {} }
+        : method === "roots/list"
+          ? { result: { roots: [{ uri: pathToFileURL(this.cwd).href, name: "project" }] } }
+          : { error: { code: -32601, message: `the agent doesn't do ${method}` } };
+    this.#transport.send(jsonRpc({ id, ...answer })).catch(() => {}); // the server ended
   }
 
-  /** Sends a request and resolves to its result. Aborting `signal` cancels it at the server. */
-  request(method, params, { signal } = {}) {
+  // One request, and what the server answers.
+  #ask(method, params, { signal } = {}) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(signal.reason);
-      const id = this.nextId++;
+      const id = this.#nextId++;
+      const settle = (how) => (value) => {
+        signal?.removeEventListener("abort", onAbort);
+        this.#pending.delete(id);
+        how(value);
+      };
       const onAbort = () => {
-        this.pending.delete(id);
-        try {
-          this.notify("notifications/cancelled", { requestId: id, reason: "cancelled by the user" });
-        } catch {
-          // the server ended
-        }
-        reject(signal.reason);
+        settle(reject)(signal.reason);
+        // At a URL, closing the connection cancels the request, as far as newer servers go; and
+        // `initialize` is never cancelled.
+        if ((this.#modern && this.config.url) || method === "initialize") return;
+        this.#transport.send(jsonRpc({ method: "notifications/cancelled", params: { requestId: id, reason: "cancelled by the user" } })).catch(() => {});
       };
       signal?.addEventListener("abort", onAbort, { once: true });
-      const done = (settle) => (value) => {
-        signal?.removeEventListener("abort", onAbort);
-        settle(value);
-      };
-      this.pending.set(id, { resolve: done(resolve), reject: done(reject) });
-      try {
-        this.#send({ id, method, ...(params !== undefined && { params }) });
-      } catch (error) {
-        this.pending.delete(id);
-        done(reject)(error);
-      }
+      this.#pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+      const request = { method, params: this.#modern ? { ...params, _meta: this.#meta } : params };
+      this.#transport.send(jsonRpc({ id, ...request }), { signal, headers: this.#headers(request) }).catch((error) => this.#pending.get(id)?.reject(error));
     });
   }
 
-  notify(method, params) {
-    this.#send({ method, ...(params !== undefined && { params }) });
+  // What each request says about the agent, in versions of the protocol without `initialize`.
+  get #meta() {
+    return { [`${META}protocolVersion`]: MODERN_VERSION, [`${META}clientInfo`]: this.#clientInfo, [`${META}clientCapabilities`]: {} };
+  }
+
+  #headers(request) {
+    if (!this.#modern || !this.config.url) return {};
+    const tool = request.method === "tools/call" ? this.tools.find(({ name }) => name === request.params.name) : null;
+    return requestHeaders(request, tool ? headerParameters(tool.inputSchema) : []);
+  }
+
+  /** Sends a request and resolves to its result. Aborting `signal` cancels it at the server. */
+  async request(method, params, { signal } = {}) {
+    try {
+      return await this.#ask(method, params, { signal });
+    } catch (error) {
+      // A server at a URL can forget its session, like when it restarts: a new one takes its place.
+      const lost = error.session && (error.status === 404 || (error.status === 400 && /session/i.test(error.message)));
+      if (!lost) throw error;
+      if (error.session === this.#transport.session) this.#introducing ??= this.#introduce(AbortSignal.timeout(START_TIMEOUT_MS)).finally(() => (this.#introducing = null));
+      await this.#introducing;
+      return this.#ask(method, params, { signal });
+    }
   }
 
   async #listTools(signal) {
     const tools = [];
+    const leftOut = [];
     let cursor;
     do {
       const page = await this.request("tools/list", cursor ? { cursor } : {}, { signal });
-      tools.push(...(Array.isArray(page?.tools) ? page.tools.filter((tool) => tool?.name) : []));
+      for (const tool of Array.isArray(page?.tools) ? page.tools : []) {
+        if (!tool?.name) continue;
+        try {
+          if (this.#modern && this.config.url) headerParameters(tool.inputSchema);
+          tools.push(tool);
+        } catch (error) {
+          leftOut.push({ name: String(tool.name), why: error.message });
+        }
+      }
       cursor = page?.nextCursor;
     } while (cursor);
-    return tools;
+    this.tools = tools;
+    this.leftOut = leftOut;
+  }
+
+  // Calls a tool. The server can want the call made again: with headers that fit how the tool is
+  // now, which listing the tools tells, or with a state it gave.
+  async #call(params, signal, again = 0) {
+    let result;
+    try {
+      result = await this.request("tools/call", params, { signal });
+    } catch (error) {
+      if (error.code !== HEADER_MISMATCH || again) throw error;
+      await this.#listTools(signal);
+      return this.#call(params, signal, again + 1);
+    }
+    const { resultType = "complete", inputRequests, requestState } = result ?? {};
+    if (resultType === "complete") return result;
+    if (resultType === "input_required" && !inputRequests && requestState !== undefined && again < MAX_CALLS_AGAIN) return this.#call({ ...params, requestState }, signal, again + 1);
+    throw new Error(resultType === "input_required" ? "it asks the user something, which the agent can't pass on" : `the agent doesn't know its kind of answer (${resultType})`);
   }
 
   /** Runs one of the server's tools, by its own name. See toolResult for what it resolves to. */
@@ -296,27 +446,28 @@ export class McpServer {
     if (this.state !== "ready") throw new Error(`the ${this.name} server isn't running${this.error ? `: ${this.error.message}` : ""}`);
     const timeout = AbortSignal.timeout(timeoutMs);
     try {
-      return toolResult(await this.request("tools/call", { name: tool, arguments: args ?? {} }, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout }));
+      return toolResult(await this.#call({ name: tool, arguments: args ?? {} }, signal ? AbortSignal.any([signal, timeout]) : timeout));
     } catch (error) {
       if (timeout.aborted && !signal?.aborted) throw new Error(`${tool} took over ${Math.round(timeoutMs / 1000)}s`);
       throw error;
     }
   }
 
-  /** Stops the server. */
-  close() {
-    if (this.state === "closed") return;
+  /** Stops the server. Resolves once it has ended. */
+  async close() {
+    this.#stopped();
+    await this.#transport?.close();
+  }
+
+  /** Stops the server at once, for when the agent is exiting and can't wait. */
+  kill() {
+    this.#stopped();
+    this.#transport?.kill();
+  }
+
+  #stopped() {
     this.state = "closed";
-    for (const { reject } of this.pending.values()) reject(new Error(`the ${this.name} server was stopped`));
-    this.pending.clear();
-    if (this.child && this.child.exitCode == null) {
-      try {
-        this.child.stdin.end();
-      } catch {
-        // already closed
-      }
-      killProcessTree(this.child);
-    }
+    this.#rejectAll(new Error(`the ${this.name} server was stopped`));
   }
 }
 
@@ -328,6 +479,7 @@ export class McpServer {
  */
 export class McpServers {
   constructor(servers = {}, options = {}) {
+    this.options = options;
     this.servers = Object.entries(servers).map(([name, config]) => new McpServer(name, config, options));
     this.started = null;
   }
@@ -344,6 +496,15 @@ export class McpServers {
     let timer;
     await Promise.race([this.started, new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs)))]);
     clearTimeout(timer);
+  }
+
+  /** Starts a server afresh, by its place in `servers`. Resolves to the new one. */
+  async restart(index, options) {
+    const old = this.servers[index];
+    const server = new McpServer(old.name, old.config, this.options);
+    this.servers[index] = server;
+    await old.close();
+    return server.start(options);
   }
 
   // The ready servers' tools by the names the model knows them by, as { server, tool }: made
@@ -389,8 +550,13 @@ export class McpServers {
     return found.server.callTool(found.tool.name, args, { signal });
   }
 
-  /** Stops them all. */
-  close() {
-    for (const server of this.servers) server.close();
+  /** Stops them all. Resolves once they have ended. */
+  async close() {
+    await Promise.all(this.servers.map((server) => server.close()));
+  }
+
+  /** Stops them all at once, for when the agent is exiting and can't wait. */
+  kill() {
+    for (const server of this.servers) server.kill();
   }
 }

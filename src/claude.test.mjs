@@ -4,6 +4,7 @@ import { agentTurn, compactMessages, createMessages } from "./agent-core.mjs";
 import { ContextWindow } from "./context.mjs";
 import {
   claudeCost,
+  claudeEfforts,
   claudeRequest,
   dropThinking,
   fetchClaudeModels,
@@ -24,7 +25,8 @@ function pieces(text) {
 
 /**
  * The stream events of a reply: `content` is a list of blocks like { type: "text", text },
- * { type: "thinking", signature }, { type: "tool_use", id, name, json } (the input as streamed)
+ * { type: "thinking", signature, text } (without text unless given), { type: "tool_use", id, name,
+ * json } (the input as streamed)
  * and { type: "fallback", from, to, category }.
  */
 function replyEvents({ content = [], stop = "end_turn", model = "claude-opus-5-5", usage = {}, category = null }) {
@@ -49,6 +51,7 @@ function replyEvents({ content = [], stop = "end_turn", model = "claude-opus-5-5
       for (const text of pieces(block.text)) events.push({ type: "content_block_delta", index, delta: { type: "text_delta", text } });
     } else if (block.type === "thinking") {
       events.push({ type: "content_block_start", index, content_block: { type: "thinking", thinking: "", signature: "" } });
+      for (const thinking of pieces(block.text ?? "")) events.push({ type: "content_block_delta", index, delta: { type: "thinking_delta", thinking } });
       events.push({ type: "content_block_delta", index, delta: { type: "signature_delta", signature: block.signature } });
     } else if (block.type === "tool_use") {
       events.push({ type: "content_block_start", index, content_block: { type: "tool_use", id: block.id, name: block.name, input: {} } });
@@ -69,7 +72,8 @@ function replyEvents({ content = [], stop = "end_turn", model = "claude-opus-5-5
 }
 
 // A streamed response of these events, each `delayMs` after the last, that stops when aborted.
-function sse(events, signal, delayMs = 0) {
+// With `drop`, the connection drops at the end.
+function sse(events, signal, { delayMs = 0, drop = false } = {}) {
   const encoder = new TextEncoder();
   const body = new ReadableStream({
     async start(controller) {
@@ -77,8 +81,10 @@ function sse(events, signal, delayMs = 0) {
         if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
         if (signal?.aborted) return controller.error(signal.reason);
         controller.enqueue(encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+        if (drop) await new Promise((resolve) => setTimeout(resolve, 5)); // the events are read first
       }
-      controller.close();
+      if (drop) controller.error(new TypeError("terminated"));
+      else controller.close();
     },
   });
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -90,8 +96,8 @@ function json(body, status = 200) {
 
 /**
  * A Claude API client whose requests are answered in turn by `replies`: reply descriptions for
- * replyEvents (with `delayMs` to stream slowly, or `events` to send as they are), or
- * { status, error } for an API error. `requests` keeps each request's body and headers, and
+ * replyEvents (with `delayMs` to stream slowly, `drop` to lose the connection at the end, or
+ * `events` to send as they are), or { status, error } for an API error. `requests` keeps each request's body and headers, and
  * GET /v1/models lists `models`.
  */
 function fakeClaude(replies, { models = [] } = {}) {
@@ -106,7 +112,7 @@ function fakeClaude(replies, { models = [] } = {}) {
         fake.requests.push({ body: JSON.parse(init.body), headers: new Headers(init.headers) });
         const reply = replies.shift() ?? { content: [{ type: "text", text: "(no more replies)" }] };
         if (reply.error) return json({ type: "error", error: reply.error }, reply.status);
-        return sse(reply.events ?? replyEvents(reply), init.signal, reply.delayMs);
+        return sse(reply.events ?? replyEvents(reply), init.signal, reply);
       },
     }),
   };
@@ -237,6 +243,16 @@ describe("toClaudeMessages", () => {
   });
 });
 
+describe("claudeEfforts", () => {
+  it("lists the effort levels a model takes, as its list says, or before that, its name", () => {
+    const supported = (...levels) => ({ effort: { supported: true, ...Object.fromEntries(["low", "medium", "high", "xhigh", "max"].map((level) => [level, { supported: levels.includes(level) }])) } });
+    expect(claudeEfforts("claude-opus-4-6", supported("low", "medium", "high", "max"))).toEqual(["low", "medium", "high", "max"]);
+    expect(claudeEfforts("claude-haiku-4-5", { effort: { supported: false } })).toEqual([]);
+    expect(claudeEfforts("claude-opus-5-6")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(claudeEfforts("claude-haiku-4-5")).toEqual([]);
+  });
+});
+
 describe("claudeRequest", () => {
   const messages = [
     { role: "system", content: "sys" },
@@ -248,12 +264,12 @@ describe("claudeRequest", () => {
     expect(request).toMatchObject({
       model: "claude-opus-5-5",
       max_tokens: 64_000,
-      betas: ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01"],
+      betas: ["server-side-fallback-2026-07-01", "thinking-binding-controls-2026-08-01", "thinking-display-updates-2026-08-18"],
       fallbacks: "default",
       cache_control: { type: "ephemeral" },
       system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
-      thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
+      thinking: { type: "adaptive", display: "updates", block_binding: { prefix_mismatch_behavior: "drop_block" } },
     });
     expect(request.tools.map((tool) => tool.name)).toEqual(toolsFor().map((tool) => tool.function.name));
     expect(request.tools[0]).toEqual({
@@ -264,6 +280,15 @@ describe("claudeRequest", () => {
     });
     expect(request).not.toHaveProperty("tool_choice");
     expect(request).not.toHaveProperty("output_config");
+  });
+
+  it("asks for notes between tool calls only from models that write them as thinking", () => {
+    const display = (model) => claudeRequest({ model, messages }).thinking?.display;
+    for (const model of ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-fable-5", "claude-mythos-5-2"]) expect(display(model), model).toBe("updates");
+    for (const model of ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-opus-4-6", "claude-haiku-4-5", "claude-next-6"]) {
+      expect(display(model), model).toBe(undefined);
+      expect(claudeRequest({ model, messages }).betas, model).toHaveLength(2);
+    }
   });
 
   it("follows what the model list says, and the effort asked for", () => {
@@ -298,7 +323,7 @@ describe("streamClaudeReply", () => {
       },
     ]);
     // The beta features go in the header.
-    expect(fake.requests[0].headers.get("anthropic-beta")).toBe("server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01");
+    expect(fake.requests[0].headers.get("anthropic-beta")).toBe("server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18");
     expect(fake.requests[0].body).not.toHaveProperty("betas");
   });
 
@@ -322,6 +347,29 @@ describe("streamClaudeReply", () => {
       { type: "tool_use", id: "toolu_1", name: "read_file", input: { path: "src/a.js" } },
     ]);
     expect(heard.toolInput).toEqual(["read_file ", 'read_file {"path": "', 'read_file {"path": "src/a.js"}']);
+  });
+
+  it("shows the notes Claude writes between tool calls, which come as thinking, but no reasoning", async () => {
+    const reply = {
+      content: [
+        { type: "text", text: "On it." },
+        { type: "thinking", signature: "reasoning" },
+        { type: "thinking", signature: "note", text: "Tokens last an hour. Checking who refreshes them." },
+        { type: "tool_use", id: "toolu_1", name: "read_file", json: '{"path":"session.js"}' },
+      ],
+      stop: "tool_use",
+    };
+    const { message, heard, fake } = await stream([reply]);
+    expect(heard.tokens.join("")).toBe("On it.\n\nTokens last an hour. Checking who refreshes them.");
+    expect(message.content).toBe(heard.tokens.join(""));
+    expect(message.claude.content[2]).toEqual({ type: "thinking", thinking: "Tokens last an hour. Checking who refreshes them.", signature: "note" });
+    expect(fake.requests[0].headers.get("anthropic-beta")).toMatch(/thinking-display-updates/);
+
+    // A model that has no such notes summarizes its reasoning there instead, which isn't shown.
+    const older = claudeRequest({ model: "claude-opus-4-6", messages: [{ role: "user", content: "hi" }] });
+    const { message: summarized, heard: heardOlder } = await stream([reply], { request: older });
+    expect(summarized.content).toBe("On it.");
+    expect(heardOlder.tokens.join("")).toBe("On it.");
   });
 
   it("doesn't keep a reply's thinking when there is nothing to send back with it", async () => {
@@ -397,6 +445,41 @@ describe("streamClaudeReply", () => {
     expect(failing.requests).toHaveLength(1);
   });
 
+  it("asks again when the connection drops or the API fails partway, twice at most", async () => {
+    const partial = replyEvents({ content: [{ type: "text", text: "Half a re" }] }).slice(0, 3);
+    const overloaded = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+    const whole = { content: [{ type: "text", text: "Whole." }] };
+    const { message, heard, fake } = await stream([{ events: partial, drop: true }, { events: [...partial, overloaded] }, whole]);
+    expect(message).toEqual({ role: "assistant", content: "Whole." });
+    expect(fake.requests).toHaveLength(3);
+    expect(heard.notices.map(({ type, error }) => [type, error.constructor.name])).toEqual([
+      ["retry", "APIConnectionError"],
+      ["retry", "APIError"],
+    ]);
+
+    const broken = Array.from({ length: 4 }, () => ({ events: partial, drop: true }));
+    await expect(stream(broken)).rejects.toThrow(/connection/i);
+    expect(broken).toHaveLength(1);
+
+    const refused = [{ events: [...partial, { type: "error", error: { type: "invalid_request_error", message: "no" } }] }, whole];
+    await expect(stream(refused)).rejects.toThrow("no");
+    expect(refused).toHaveLength(1);
+  });
+
+  it("leaves a connection that never came about to the SDK, which has retried it", async () => {
+    let requests = 0;
+    const client = new Anthropic({
+      apiKey: "test-key",
+      maxRetries: 0,
+      fetch: async () => {
+        requests++;
+        throw new TypeError("fetch failed");
+      },
+    });
+    await expect(streamClaudeReply({ client, request: claudeRequest({ model: "claude-opus-5-5", messages: [{ role: "user", content: "hi" }] }) })).rejects.toThrow(/connection/i);
+    expect(requests).toBe(1);
+  });
+
   it("stops when cancelled, rejecting with the signal's reason", async () => {
     const controller = new AbortController();
     const tokens = [];
@@ -440,7 +523,8 @@ describe("fetchClaudeModels", () => {
 describe("claudeCost", () => {
   it("estimates a request's cost from list prices", () => {
     const usage = { input_tokens: 1_000_000, cache_creation_input_tokens: 1_000_000, cache_read_input_tokens: 1_000_000, output_tokens: 1_000_000 };
-    expect(claudeCost("claude-opus-5-5", usage)).toBeCloseTo(4 + 5 + 0.2 + 20, 10);
+    expect(claudeCost("claude-opus-5-6", usage)).toBeCloseTo(4 + 5 + 0.2 + 20, 10);
+    expect(claudeCost("claude-sonnet-5-6", usage)).toBeCloseTo(2 + 2.5 + 0.1 + 10, 10);
     expect(claudeCost("claude-haiku-4-5-20251001", { input_tokens: 1_000_000 })).toBeCloseTo(1, 10);
     // Claude Haiku 5.5 costs more for a prompt over 100k tokens.
     expect(claudeCost("claude-haiku-5-5", { input_tokens: 100_000 })).toBeCloseTo(0.01, 10);

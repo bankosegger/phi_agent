@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { commandEnv, killProcessTree } from "./processes.mjs";
-import { displayWidth } from "./theme.mjs";
+import { SGR, displayWidth, onlyStyles } from "./theme.mjs";
 
 // The status line above the prompt: the model in use, the git branch (with a * when there are
 // changes to tracked files that aren't committed), and the modes that change what the agent
@@ -17,7 +17,14 @@ function run(command, args, { shell = false, input = null, cwd = process.cwd(), 
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(command, args, { shell, cwd, env: commandEnv(), stdio: [input == null ? "ignore" : "pipe", "pipe", "ignore"], windowsHide: true });
+      child = spawn(command, args, {
+        shell,
+        cwd,
+        env: commandEnv(),
+        stdio: [input == null ? "ignore" : "pipe", "pipe", "ignore"],
+        windowsHide: true,
+        detached: process.platform !== "win32", // see killProcessTree
+      });
     } catch {
       resolve(null);
       return;
@@ -65,16 +72,10 @@ export async function gitState(cwd = process.cwd()) {
   return branch ? { branch, dirty } : null;
 }
 
-/** The built-in status line's parts, joined: "claude-opus-5-5 · main* · plan mode". */
-export function statusText({ model, git = null, plan = false, sandbox = false, yes = false }) {
-  return [model, git && `${git.branch}${git.dirty ? "*" : ""}`, plan && "plan mode", sandbox && "sandbox", yes && "approves everything"].filter(Boolean).join(" · ");
+/** The built-in status line's parts, joined: "claude-opus-5-6 · high effort · main* · plan mode". */
+export function statusText({ model, effort = null, git = null, plan = false, sandbox = false, yes = false }) {
+  return [model, effort && `${effort} effort`, git && `${git.branch}${git.dirty ? "*" : ""}`, plan && "plan mode", sandbox && "sandbox", yes && "approves everything"].filter(Boolean).join(" · ");
 }
-
-// Colors and styles (SGR, like ESC[32m) are kept in a command's line; any other escape or
-// control character could move the cursor and break the prompt under it. An OSC sequence, like
-// a link's, goes whole, so its address isn't left as text.
-const ESCAPES = /\x1b\[[0-9;]*m|\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?|[\x00-\x08\x0b-\x1f\x7f]/g;
-const SGR = /^\x1b\[[0-9;]*m$/;
 
 /**
  * `line` cut to `width` columns, with … at the end if it was cut. Color codes in it count for
@@ -103,14 +104,14 @@ export function fitLine(line, width) {
 
 /**
  * The first line `command` prints, run with the shell, given `info` as JSON on its input: null
- * if it fails, prints nothing, or doesn't end within two seconds. Its colors are kept, and other
- * control characters left out.
+ * if it fails, prints nothing, or doesn't end within two seconds. Its colors are kept; other
+ * control characters, which could break the prompt under it, are left out.
  */
 export async function commandStatus(command, info, { cwd = process.cwd(), timeoutMs = COMMAND_TIMEOUT_MS } = {}) {
   const output = await run(command, [], { shell: true, input: `${JSON.stringify(info)}\n`, cwd, timeoutMs });
   const line = output
     ?.split(/\r?\n/)
-    .map((text) => text.replaceAll("\t", " ").replace(ESCAPES, (match) => (SGR.test(match) ? match : "")))
+    .map((text) => onlyStyles(text.replaceAll("\t", " ")))
     .find((text) => displayWidth(text.trim()) > 0);
   return line ?? null;
 }

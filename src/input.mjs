@@ -33,15 +33,22 @@ export function createInput({
   pasteWindowMs = PASTE_WINDOW_MS,
 } = {}) {
   const earlierListeners = new Set(input.listeners("keypress")); // readline adds its own next
+  // Count keypresses within each read from the terminal. Readline's line event doesn't tell a
+  // pasted command from one typed by hand, but a paste sends its keys together in one read.
+  let read = 0;
+  const countRead = () => read++;
+  input.on("data", countRead);
   const rl = readline.createInterface({ input, output, terminal, history: [...history], historySize: 500, removeHistoryDuplicates: true, completer });
   rl.on("history", (lines) => onHistory?.(lines));
   const closed = new AbortController();
   const queued = [];
-  let paste = null; // { lines, timer } while pasted lines are arriving
+  let wasPasted = false; // whether the last input came from a paste or a pipe
+  let paste = null; // { lines, pasted, timer } while pasted lines are arriving
   let waiting = null; // resolves the pending next()
   let asking = false; // whether ask() is waiting for an answer
   let shownPrompt = ""; // the prompt of the pending next()
   let draft = []; // the lines so far of an input that goes on, without their "\"
+  let draftPasted = false; // whether any of those lines came from a paste
 
   // --- Ctrl+R: searching the history ---
   // Readline has no search of its own, so the keys go to it through here: while searching, they
@@ -94,6 +101,11 @@ export function createInput({
 
   const MOVES = new Set(["left", "right", "home", "end"]);
   const PRINTABLE = /^[^\x00-\x1f\x7f]+$/;
+  let keyRead = -1;
+  let keysInRead = 0;
+  let pendingPasted = false;
+  let linePasted = false;
+  let pasteKey = false;
 
   // Handles a key while searching, or Ctrl+R to start. Returns whether readline should get the
   // key too: Enter, to enter the line found, and keys that move the cursor in it.
@@ -132,6 +144,21 @@ export function createInput({
   };
 
   const onKeypress = (text, key) => {
+    if (keyRead !== read) {
+      keyRead = read;
+      keysInRead = 0;
+    }
+    keysInRead++;
+    if (keysInRead > 1) pendingPasted = true;
+    if (key?.name === "paste") {
+      pasteKey = true;
+      pendingPasted = true;
+      setImmediate(() => (pasteKey = false));
+    }
+    if (key?.name === "return" || key?.name === "enter") {
+      linePasted = pendingPasted || keysInRead > 1 || pasteKey;
+      pendingPasted = false;
+    }
     if (!searchKey(text, key)) return;
     for (const listener of lineEditor) listener.call(input, text, key);
   };
@@ -155,14 +182,15 @@ export function createInput({
     if (!rl.terminal) output.write(`${text}\n`);
   };
 
-  const deliver = (text) => {
+  const deliver = (text, pasted = false) => {
     if (waiting) {
       const resolve = waiting;
       waiting = null;
+      wasPasted = pasted;
       if (text != null) echo(text);
       resolve(text);
     } else {
-      queued.push(text);
+      queued.push({ text, pasted });
       if (rl.terminal) onQueued?.(text);
     }
   };
@@ -172,13 +200,14 @@ export function createInput({
     // Entering it (this emits "line", which adds it to the paste) keeps the paste whole.
     if (rl.line && !closed.signal.aborted) rl.write("\n");
 
-    const { lines, timer } = paste;
+    const { lines, pasted, timer } = paste;
     clearTimeout(timer);
     paste = null;
 
     // A line typed (not pasted) with a "\" at its end goes on in the next line.
     if (lines.length === 1 && lines[0].endsWith("\\") && !closed.signal.aborted) {
       draft.push(lines[0].slice(0, -1));
+      draftPasted ||= pasted;
       forget(lines);
       if (waiting) {
         rl.setPrompt(continuationPrompt);
@@ -188,19 +217,25 @@ export function createInput({
     }
     const all = [...draft, ...lines];
     draft = [];
+    const commandWasPasted = pasted || draftPasted;
+    draftPasted = false;
     if (all.length > 1) forget(lines);
-    deliver(all.join("\n"));
+    deliver(all.join("\n"), commandWasPasted);
   };
 
   rl.on("line", (line) => {
-    if (!rl.terminal) return deliver(line);
-    paste ??= { lines: [] };
+    const pastedLine = linePasted || pasteKey;
+    linePasted = false;
+    if (!rl.terminal) return deliver(line, true);
+    paste ??= { lines: [], pasted: false };
+    paste.pasted ||= pastedLine;
     paste.lines.push(line);
     clearTimeout(paste.timer);
     paste.timer = setTimeout(endPaste, pasteWindowMs);
   });
 
   rl.on("close", () => {
+    input.removeListener("data", countRead);
     closed.abort();
     if (paste) endPaste();
     if (waiting) deliver(null);
@@ -210,11 +245,15 @@ export function createInput({
     // The next input, or null once input has ended. Shows `prompt` while it waits.
     next(prompt) {
       if (queued.length) {
-        const text = queued.shift();
+        const { text, pasted } = queued.shift();
+        wasPasted = pasted;
         output.write(`${prompt}${text}\n`); // what runs now, entered earlier
         return Promise.resolve(text);
       }
-      if (closed.signal.aborted) return Promise.resolve(null);
+      if (closed.signal.aborted) {
+        wasPasted = false;
+        return Promise.resolve(null);
+      }
 
       // An input started while the agent worked goes on after the prompt. A search the user
       // started then goes on too, and ends with this prompt.
@@ -235,7 +274,7 @@ export function createInput({
     // A one-line answer to `query`, or null if `signal` aborts or input ends.
     async ask(query, signal) {
       if (!rl.terminal && queued.length) {
-        const answer = queued.shift();
+        const { text: answer } = queued.shift();
         output.write(`${query}${answer}\n`);
         return answer;
       }
@@ -272,6 +311,7 @@ export function createInput({
     discardDraft() {
       if (!rl.terminal || (!draft.length && !rl.line)) return false;
       draft = [];
+      draftPasted = false;
       if (rl.line) {
         rl.write(null, { ctrl: true, name: "e" }); // to the end of the line,
         rl.write(null, { ctrl: true, name: "u" }); // and delete it all
@@ -292,6 +332,11 @@ export function createInput({
     // Whether the user has typed part of a line in the terminal and not entered it yet.
     get typing() {
       return Boolean(rl.terminal && rl.line);
+    },
+
+    // Whether the last input came from a paste or a pipe, where a shell command needs a check.
+    get wasPasted() {
+      return wasPasted;
     },
 
     // handler() runs on each key pressed in the terminal, before the key is shown, so output

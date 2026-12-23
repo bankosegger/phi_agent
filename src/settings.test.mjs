@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -64,29 +64,58 @@ describe("loadSettings", () => {
       plain: { command: "node", args: ["server.js"] },
       off: { command: "node", disabled: true },
       remote: { url: "https://mcp.example.com/mcp" },
+      token: { type: "http", url: "http://localhost:3000/mcp?team=1", headers: { Authorization: "Bearer ${PHI_TEST_TOKEN}", "X-Plain": "$HOME {x}" } },
       "bad name": { command: "x" },
       noCommand: { args: ["x"] },
       badArgs: { command: "x", args: "--flag" },
       badEnv: { command: "x", env: { PORT: 3000 } },
     };
+    vi.stubEnv("PHI_TEST_TOKEN", "secret");
     withFolders({ project: { mcpServers }, home: { mcpServers } }, ({ cwd, home }) => {
       const { settings, problems } = loadSettings({ cwd, home });
       expect(settings.mcpServers).toEqual({
         github: { command: "npx", args: ["-y", "@modelcontextprotocol/server-github"], env: { GITHUB_TOKEN: "t" } },
         plain: { command: "node", args: ["server.js"], env: {} },
+        remote: { url: "https://mcp.example.com/mcp", headers: {} },
+        token: { url: "http://localhost:3000/mcp?team=1", headers: { Authorization: "Bearer secret", "X-Plain": "$HOME {x}" } },
       });
       expect(problems).toEqual([
-        `.phi-agent/settings.json: "mcpServers" only counts in your own ~/.phi-agent/settings.json: a project's settings can't start programs`,
-        '~/.phi-agent/settings.json: the MCP server "remote" is at a URL: only servers started with a command work yet',
+        `.phi-agent/settings.json: "mcpServers" only counts in your own ~/.phi-agent/settings.json: a project's settings can't add servers`,
         '~/.phi-agent/settings.json: the MCP server "bad name" needs a name of letters, digits, - and _',
-        '~/.phi-agent/settings.json: the MCP server "noCommand" needs a "command", like "npx"',
+        '~/.phi-agent/settings.json: the MCP server "noCommand" needs a "command", like "npx", or a "url"',
         `~/.phi-agent/settings.json: the MCP server "badArgs"'s "args" should be a list of strings`,
         `~/.phi-agent/settings.json: the MCP server "badEnv"'s "env" should be an object of strings, like { "TOKEN": "…" }`,
       ]);
     });
+    vi.unstubAllEnvs();
     // An MCP server's tool can be allowed by its name.
     withFolders({ home: { allow: ["mcp__github__get_issue"] } }, ({ cwd, home }) => {
       expect(loadSettings({ cwd, home })).toMatchObject({ settings: { allow: ["mcp__github__get_issue"] }, problems: [] });
+    });
+  });
+
+  it("says what is wrong with an MCP server at a URL, without what its headers hold", () => {
+    const mcpServers = {
+      old: { type: "sse", url: "https://mcp.example.com/sse" },
+      file: { url: "file:///etc/passwd" },
+      notUrl: { url: "mcp.example.com" },
+      login: { url: "https://me:secret@mcp.example.com/" },
+      list: { url: "https://mcp.example.com/", headers: ["Authorization: x"] },
+      newline: { url: "https://mcp.example.com/", headers: { Authorization: "Bearer secret\nX: y" } },
+      unset: { url: "https://mcp.example.com/", headers: { A: "${PHI_TEST_UNSET} ${PHI_TEST_UNSET}", B: "${PHI_TEST_UNSET_2}" } },
+    };
+    withFolders({ home: { mcpServers } }, ({ cwd, home }) => {
+      const { settings, problems } = loadSettings({ cwd, home });
+      expect(settings.mcpServers).toEqual({});
+      expect(problems.map((problem) => problem.replace("~/.phi-agent/settings.json: the MCP server ", ""))).toEqual([
+        '"old" is of the older "sse" type, which the agent doesn\'t do: many of those have a newer "http" address too',
+        `"file"'s "url" should be a web address, like "https://mcp.example.com/mcp"`,
+        `"notUrl"'s "url" should be a web address, like "https://mcp.example.com/mcp"`,
+        `"login"'s "url" has a login in it: put that in its "headers"`,
+        `"list"'s "headers" should be an object of strings, like { "Authorization": "Bearer …" }`,
+        `"newline"'s "Authorization" header has a character headers can't have, like a line break`,
+        `"unset"'s "headers" need PHI_TEST_UNSET, PHI_TEST_UNSET_2 set in the environment`,
+      ]);
     });
   });
 
@@ -136,7 +165,7 @@ describe("loadSettings", () => {
         // Rules are written as they are matched: "tool: what", words one space apart.
         expect(settings).toEqual({ bell: true, allow: ["shell: npm test", "fetch_url: docs.python.org"] });
         expect(problems).toEqual([
-          '.phi-agent/settings.json: "model" should be a model ID, like claude-opus-5-5',
+          '.phi-agent/settings.json: "model" should be a model ID, like claude-opus-5-6',
           '.phi-agent/settings.json: "effort" should be one of low, medium, high, xhigh, max',
           '.phi-agent/settings.json: "maxToolRounds" should be a whole number from 1 up',
           '.phi-agent/settings.json: "theme" isn\'t a setting; there are model, effort, maxToolRounds, sandbox, bell, statusLine, allow, mcpServers',
@@ -147,6 +176,14 @@ describe("loadSettings", () => {
         ]);
       },
     );
+  });
+
+  it("takes no model name that could write to the terminal", () => {
+    withFolders({ project: { model: "gpt\x1b]0;hi\x07" }, home: { model: "claude\u009b31m" } }, ({ cwd, home }) => {
+      const { settings, problems } = loadSettings({ cwd, home });
+      expect(settings).toEqual({});
+      expect(problems).toHaveLength(2);
+    });
   });
 
   it("gives rules that allow tool calls as the rules saved by answering \"a\" do", () => {
@@ -167,7 +204,7 @@ describe("loadSettings", () => {
       expect(settings).toEqual({});
       expect(files).toEqual([".phi-agent/settings.json", "~/.phi-agent/settings.json"]);
       expect(problems[0]).toMatch(/^\.phi-agent\/settings\.json: isn't valid JSON, so it isn't used: /);
-      expect(problems[1]).toBe('~/.phi-agent/settings.json: should hold an object, like { "model": "claude-opus-5-5" }');
+      expect(problems[1]).toBe('~/.phi-agent/settings.json: should hold an object, like { "model": "claude-opus-5-6" }');
     });
   });
 

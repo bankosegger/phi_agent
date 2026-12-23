@@ -26,31 +26,44 @@ export function commandEnv(env = process.env) {
   return result;
 }
 
+// The commands running now, in the background or not.
+const commands = new Set();
+
 // Starts `cmd` with the system shell in the project folder. stdin is closed so commands that wait
 // for input fail fast instead of hanging. On POSIX the command gets its own process group so the
 // whole group can be killed. (On Windows, detached would open a new console window; taskkill /T
 // covers the tree.)
 export function spawnShell(cmd) {
-  return spawn(cmd, {
+  const child = spawn(cmd, {
     shell: true,
     env: commandEnv(),
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     detached: process.platform !== "win32",
   });
+  commands.add(child);
+  for (const event of ["error", "close"]) child.once(event, () => commands.delete(child));
+  return child;
 }
 
-// Kills the command and anything it started; the shell alone may leave children running.
-export function killProcessTree(child) {
+// Kills the command and anything it started; the shell alone may leave children running. On
+// POSIX, `signal` can ask them to end instead, and the command must have a process group of its
+// own (`detached`, as spawnShell has it).
+export function killProcessTree(child, signal = "SIGKILL") {
   try {
     if (process.platform === "win32") {
       spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
     } else {
-      process.kill(-child.pid, "SIGKILL");
+      process.kill(-child.pid, signal);
     }
   } catch {
     // Already exited.
   }
+}
+
+/** Kills every running command at once, for when the agent is exiting and can't wait. */
+export function killCommands() {
+  for (const child of commands) killProcessTree(child);
 }
 
 class BackgroundProcess {
@@ -186,11 +199,6 @@ export class BackgroundProcesses {
     await Promise.all(running.map((proc) => proc.stop()));
     this.#processes.clear();
     return running.length;
-  }
-
-  /** Kills every running process at once, for when the agent is exiting and can't wait. */
-  killAll() {
-    for (const proc of this.running) killProcessTree(proc.child);
   }
 }
 

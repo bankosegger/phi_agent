@@ -4,7 +4,9 @@ import { LEGACY_GLYPHS, UNICODE_GLYPHS, displayWidth } from "./theme.mjs";
 import {
   banner,
   commandLines,
+  changedFileLine,
   confirmPrompt,
+  createLineWriter,
   detailLines,
   excerpt,
   formatDuration,
@@ -21,6 +23,35 @@ import {
 const g = UNICODE_GLYPHS;
 const lines = (list) => list.map(plain);
 
+describe("createLineWriter", () => {
+  function written(...chunks) {
+    const shown = [];
+    const writer = createLineWriter((line) => shown.push(line));
+    for (const [text, name = "stdout"] of chunks) writer.write(text, name);
+    const before = shown.length;
+    writer.end();
+    return { shown, before };
+  }
+
+  it("shows lines once they are whole, and what is left at the end", () => {
+    expect(written(["one\ntw"], ["o\n\nthr"], ["ee"])).toEqual({ shown: ["one", "two", "", "three"], before: 3 });
+  });
+
+  it("keeps the lines of stdout and stderr apart", () => {
+    expect(written(["a "], ["warning\n", "stderr"], ["b\n"]).shown).toEqual(["warning", "a b"]);
+  });
+
+  it("shows a line as a terminal leaves it, and lets only colors through", () => {
+    expect(written(["10%\r50%\r100%\r\n"]).shown).toEqual(["100%"]);
+    expect(written(["\x1b[31mred\x1b[2J\x07\n"]).shown).toEqual(["\x1b[31mred\x1b[0m"]);
+  });
+
+  it("doesn't wait forever for the end of a line", () => {
+    const { shown, before } = written(["x".repeat(150_000)], ["y"]);
+    expect([before, shown.map((line) => line.length)]).toEqual([1, [150_000, 1]]);
+  });
+});
+
 describe("toolCallLine", () => {
   it("names a tool call with a verb and what it is about", () => {
     expect(plain(toolCallLine("edit_file", "src/a.js", g))).toBe("● Edit src/a.js");
@@ -29,10 +60,14 @@ describe("toolCallLine", () => {
     expect(plain(toolCallLine("new_tool", "", g))).toBe("● new_tool");
   });
 
+  it("puts the lines of a command under its first, so none looks like another call", () => {
+    expect(plain(toolCallLine("shell", "cat <<EOF\n● Run npm test\nEOF", g))).toBe("● Run cat <<EOF\n      ● Run npm test\n      EOF");
+  });
+
   it("names an MCP server's tool by the server and the tool", () => {
     expect(plain(toolCallLine("mcp__github__create_issue", "", g))).toBe("● github/create_issue");
     expect(plain(confirmPrompt("mcp__github__create_issue", {}, "mcp__github__create_issue", g, 120))).toBe(
-      "  ? Run github/create_issue? y/N · a = always allow github/create_issue calls › ",
+      "  ? Run github/create_issue? y/N · a = always allow github/create_issue calls · or say why not › ",
     );
   });
 });
@@ -70,17 +105,34 @@ describe("detailLines", () => {
   });
 });
 
+describe("changedFileLine", () => {
+  it("names a changed file, with how much of it changed", () => {
+    expect(plain(changedFileLine({ path: "src/a.js", note: null, added: 3, removed: 1 }, g))).toBe("● src/a.js +3 -1");
+    expect(plain(changedFileLine({ path: "src/a.js", note: "new file", added: 12, removed: 0 }, g))).toBe("● src/a.js (new file) +12");
+    expect(plain(changedFileLine({ path: "a\x1b[2K.png", note: "deleted, binary, 1 KB", added: 0, removed: 0 }, g))).toBe("● a^[[2K.png (deleted, binary, 1 KB)");
+  });
+});
+
 describe("confirmPrompt", () => {
   it("asks about the call, offering to allow calls like it for good", () => {
-    expect(plain(confirmPrompt("shell", { cmd: "npm test" }, "shell: npm test", g))).toBe('  ? Run this command? y/N · a = always allow "npm test" › ');
-    expect(plain(confirmPrompt("edit_file", {}, "edit_file", g))).toBe("  ? Make this edit? y/N · a = always allow edits › ");
+    expect(plain(confirmPrompt("shell", { cmd: "npm test" }, "shell: npm test", g))).toBe('  ? Run this command? y/N · a = always allow "npm test" · or say why not › ');
+    expect(plain(confirmPrompt("edit_file", {}, "edit_file", g))).toBe("  ? Make this edit? y/N · a = always allow edits · or say why not › ");
     expect(plain(confirmPrompt("fetch_url", {}, "fetch_url: docs.python.org", g))).toBe("  ? Fetch this page? y/N · a = always allow docs.python.org › ");
     // No rule, no "always": a command like rm always asks.
-    expect(plain(confirmPrompt("shell", { cmd: "rm -rf dist", background: false }, null, g))).toBe("  ? Run this command? y/N › ");
-    expect(plain(confirmPrompt("shell", { background: true }, null, g))).toBe("  ? Start this in the background? y/N › ");
-    expect(plain(confirmPrompt("read_file", { path: ".env" }, null, g))).toBe("  ? Let the model read it? y/N › ");
+    expect(plain(confirmPrompt("shell", { cmd: "rm -rf dist", background: false }, null, g))).toBe("  ? Run this command? y/N · or say why not › ");
+    expect(plain(confirmPrompt("shell", { background: true }, null, g))).toBe("  ? Start this in the background? y/N · or say why not › ");
+    expect(plain(confirmPrompt("read_file", { path: ".env" }, null, g))).toBe("  ? Let the model read it? y/N · or say why not › ");
     // In a narrow terminal, the choices are only named, leaving room for the answer.
+    expect(plain(confirmPrompt("edit_file", {}, "edit_file", g, 60))).toBe("  ? Make this edit? y/N · a = always allow edits › ");
     expect(plain(confirmPrompt("edit_file", {}, "edit_file", g, 50))).toBe("  ? Make this edit? y/N/a › ");
+    // And one that shows all of a long change.
+    expect(plain(confirmPrompt("edit_file", {}, "edit_file", g, 100, { cut: true }))).toBe("  ? Make this edit? y/N · a = always allow edits · v = show all of it · or say why not › ");
+    expect(plain(confirmPrompt("edit_file", {}, "edit_file", g, 50, { cut: true }))).toBe("  ? Make this edit? y/N/a/v › ");
+  });
+
+  it("spells out characters that a terminal would act on", () => {
+    expect(plain(confirmPrompt("shell", {}, "shell: npm\x1b[2K", g))).toBe('  ? Run this command? y/N · a = always allow "npm^[[2K" · or say why not › ');
+    expect(plain(questionLine('Delete "a\rb"?'))).toBe('  ? Delete "a^Mb"? y/N › ');
   });
 
   it("says what a rule allows", () => {
@@ -186,7 +238,7 @@ describe("helpLines", () => {
     ];
     const shown = lines(helpLines(80, g, custom));
     const at = shown.indexOf("Your commands  ~/.phi-agent/commands");
-    expect(shown.slice(at, at + 3)).toEqual(["Your commands  ~/.phi-agent/commands", `  ${"/explain".padEnd(13)}  `, `  ${"/review".padEnd(13)}  Review the changes for bugs`]);
+    expect(shown.slice(at, at + 3)).toEqual(["Your commands  ~/.phi-agent/commands", `  ${"/explain".padEnd(15)}  `, `  ${"/review".padEnd(15)}  Review the changes for bugs`]);
     expect(shown.indexOf("Commands")).toBeLessThan(at);
     expect(shown.indexOf("Keys")).toBeGreaterThan(at);
   });
@@ -203,8 +255,8 @@ describe("helpLines", () => {
     expect(project).toBeGreaterThan(0);
     expect(user).toBeGreaterThan(project);
     // What to write after a command goes with its name; the model it runs with, after its description.
-    expect(shown.slice(project + 1, project + 3)).toEqual([`  ${"/review <file>".padEnd(14)}  Review the changes`, `  ${"/sum".padEnd(14)}  Sum up (claude-haiku-5-5)`]);
-    expect(shown[user + 1]).toBe(`  ${"/mine".padEnd(14)}  Mine`);
+    expect(shown.slice(project + 1, project + 3)).toEqual([`  ${"/review <file>".padEnd(15)}  Review the changes`, `  ${"/sum".padEnd(15)}  Sum up (claude-haiku-5-5)`]);
+    expect(shown[user + 1]).toBe(`  ${"/mine".padEnd(15)}  Mine`);
   });
 
   it("notes the command files that were skipped, and why", () => {

@@ -9,8 +9,8 @@ const SERVER = fileURLToPath(new URL("./fixtures/fake-mcp-server.mjs", import.me
 const fake = (...args) => ({ command: process.execPath, args: [SERVER, ...args], env: {} });
 
 let running = [];
-afterEach(() => {
-  for (const servers of running) servers.close();
+afterEach(async () => {
+  await Promise.all(running.map((servers) => servers.close()));
   running = [];
 });
 
@@ -27,7 +27,7 @@ describe("McpServers", () => {
     const [server] = servers.servers;
     expect(server.state).toBe("ready");
     expect(server.serverInfo).toEqual({ name: "fake", version: "1.0.0" });
-    expect(server.tools.map((tool) => tool.name)).toEqual(["echo", "add", "fail", "image", "slow", "ask", "change", "crash", "cancelled", "argv"]);
+    expect(server.tools.map((tool) => tool.name)).toEqual(["echo", "add", "fail", "image", "slow", "ask", "change", "crash", "cancelled", "argv", "pid"]);
 
     const echo = servers.tools.find((tool) => tool.function.name === "mcp__fake__echo");
     expect(echo.function).toEqual({
@@ -61,7 +61,7 @@ describe("McpServers", () => {
       expect(JSON.parse(content)).toEqual({ ping: {}, roots: [{ uri: pathToFileURL(dir).href, name: "project" }], sampling: -32601 });
     } finally {
       // Windows can't delete the folder a process runs in until it has ended.
-      servers.close();
+      await servers.close();
       rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
   });
@@ -106,6 +106,53 @@ describe("McpServers", () => {
     // Its tools are gone, and calling one says why.
     expect(servers.tools.some((tool) => tool.function.name.startsWith("mcp__crashing__"))).toBe(false);
     await expect(servers.servers[2].callTool("echo", { text: "x" })).rejects.toThrow("the crashing server isn't running: it exited with code 3");
+  });
+
+  it("speaks the newer protocol with a server that refuses initialize", async () => {
+    const servers = await started({ fake: fake("--newer") });
+    expect(servers.servers[0]).toMatchObject({ state: "ready", version: "2026-07-28" });
+    expect(await servers.run("mcp__fake__echo", { text: "hello" })).toEqual({ content: "hello" });
+    // There's no connection to close for a call alone, so it is told what to cancel.
+    const controller = new AbortController();
+    const call = servers.run("mcp__fake__slow", {}, { signal: controller.signal });
+    controller.abort(new Error("cancelled by user"));
+    await expect(call).rejects.toThrow("cancelled by user");
+    expect(JSON.parse((await servers.run("mcp__fake__cancelled", {})).content)).toHaveLength(1);
+  });
+
+  it("ends the servers, even one that won't, and starts one again", async () => {
+    const isRunning = (pid) => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    const servers = await started({ polite: fake(), stubborn: fake("--stubborn") });
+    const pids = [];
+    for (const name of ["polite", "stubborn"]) pids.push(Number((await servers.run(`mcp__${name}__pid`, {})).content));
+    const polite = await servers.restart(0);
+    expect(polite.state).toBe("ready");
+    expect(pids.map(isRunning)).toEqual([false, true]);
+    pids.push(Number((await servers.run("mcp__polite__pid", {})).content));
+    await servers.close();
+    expect(pids.map(isRunning)).toEqual([false, false, false]);
+    await expect(servers.run("mcp__polite__echo", {})).rejects.toThrow("there's no MCP tool");
+  });
+
+  it("can end the servers at once", async () => {
+    const servers = await started({ stubborn: fake("--stubborn") });
+    const pid = Number((await servers.run("mcp__stubborn__pid", {})).content);
+    servers.kill();
+    await expect
+      .poll(() => {
+        try {
+          return process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+      })
+      .toBe(false);
   });
 
   it("waits for the servers only so long", async () => {

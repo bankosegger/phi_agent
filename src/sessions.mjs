@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PLAN_NOTE } from "./agent-core.mjs";
+import { plainText } from "./theme.mjs";
 import { ignoreAgentFolder } from "./tools.mjs";
 
 // Conversations are saved in the project, under .agent/sessions, after every task, so a later
@@ -57,20 +58,26 @@ export function loadSession(file) {
   return { ...session, file };
 }
 
+// The history's file is in the project, so it may have come with it, from someone else. Shell
+// commands ("!npm test") stay out of it, since they run without asking: up and Enter would do.
+// So does what the terminal would act on rather than show.
+const keptInHistory = (line) => line.trim() && !line.trimStart().startsWith("!") && line === plainText(line);
+
 /** The lines entered at the prompt before, newest first, as readline keeps them. */
 export function loadHistory(file = HISTORY_FILE) {
   try {
-    return readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean).reverse();
+    return readFileSync(file, "utf8").split(/\r?\n/).filter(keptInHistory).reverse();
   } catch {
     return [];
   }
 }
 
-/** Saves the prompt's history (newest first). */
+/** Saves the prompt's history (newest first), without its shell commands. */
 export function saveHistory(lines, file = HISTORY_FILE) {
   mkdirSync(dirname(file), { recursive: true });
   ignoreAgentFolder();
-  writeFileSync(file, lines.length ? `${[...lines].reverse().join("\n")}\n` : "");
+  const kept = lines.filter(keptInHistory);
+  writeFileSync(file, kept.length ? `${kept.reverse().join("\n")}\n` : "");
 }
 
 // The saved conversations, the one saved last first, messages and all, each with its number in

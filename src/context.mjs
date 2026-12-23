@@ -1,3 +1,4 @@
+import { EFFORTS } from "./claude.mjs";
 import { tools } from "./tools.mjs";
 
 // Keeps a conversation inside the model's context window. Old tool output goes first, since the
@@ -30,12 +31,12 @@ export function isOverflowError(error) {
   return OVERFLOW.test(String(error?.message ?? ""));
 }
 
-// The length of a message (or messages) as JSON, counting each image as IMAGE_CHARS. The content
-// blocks a reply from the Claude API keeps (see claude.mjs) repeat its text and tool calls, so
-// they don't count.
+// The length of a message (or messages) as JSON, counting each image as IMAGE_CHARS. What a reply
+// keeps to go back to its model as it came doesn't count: Claude's content blocks repeat its text
+// and tool calls (see claude.mjs), and reasoning is mostly encrypted, far longer than its tokens.
 function size(value) {
   return JSON.stringify(value, (key, part) => {
-    if (key === "claude") return undefined;
+    if (key === "claude" || key === "openrouter") return undefined;
     return key === "url" && typeof part === "string" && part.startsWith("data:") ? IMAGE_STAND_IN : part;
   }).length;
 }
@@ -146,10 +147,17 @@ export class ContextWindow {
   }
 }
 
+// The effort levels an OpenRouter model takes, of those the agent knows: all of them if the list
+// names none in particular, or null for a model that doesn't reason, or whose effort is fixed.
+function effortsOf(reasoning) {
+  if (!reasoning || reasoning.supported_efforts === undefined) return null;
+  return reasoning.supported_efforts === null ? EFFORTS : EFFORTS.filter((level) => reasoning.supported_efforts.includes(level));
+}
+
 /**
  * What OpenRouter says about each model it lists, as a Map from model ID to { contextLength (in
- * tokens, or null), images (whether it can see them), tools (whether it can call tools) }.
- * images and tools are null when the list doesn't say.
+ * tokens, or null), images (whether it can see them), tools (whether it can call tools), efforts
+ * (the effort levels it takes, or null) }. images and tools are null when the list doesn't say.
  */
 export async function fetchModels(openai) {
   const models = new Map();
@@ -161,6 +169,7 @@ export async function fetchModels(openai) {
       contextLength: model.context_length > 0 ? model.context_length : null,
       images: Array.isArray(inputs) ? inputs.includes("image") : null,
       tools: Array.isArray(parameters) ? parameters.includes("tools") : null,
+      efforts: effortsOf(model.reasoning),
     });
   }
   return models;

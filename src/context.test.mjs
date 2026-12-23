@@ -124,11 +124,13 @@ describe("ContextWindow", () => {
     expect(messages[2].tool_calls[0].function.arguments).toBe("{}");
   });
 
-  it("doesn't count the content blocks of Claude API replies, which repeat their text and calls", () => {
+  it("doesn't count what replies keep for their model: Claude's content blocks, which repeat their text and calls, and reasoning", () => {
     const context = new ContextWindow();
     const reply = { role: "assistant", content: "x".repeat(3000) };
     const withBlocks = { ...reply, claude: { content: [{ type: "thinking", signature: "s".repeat(500) }, { type: "text", text: reply.content }] } };
     expect(context.estimate([system, withBlocks])).toBe(context.estimate([system, reply]));
+    const withReasoning = { ...reply, openrouter: { model: "vendor/thinker", reasoning_details: [{ type: "reasoning.encrypted", data: "s".repeat(500) }] } };
+    expect(context.estimate([system, withReasoning])).toBe(context.estimate([system, reply]));
   });
 
   it("knows when a request was too long, and how large the window is", () => {
@@ -162,7 +164,7 @@ describe("ContextWindow", () => {
 });
 
 describe("fetchModels", () => {
-  it("reads each model's context window, and whether it sees images and calls tools", async () => {
+  it("reads each model's context window, whether it sees images and calls tools, and its effort levels", async () => {
     const openai = {
       models: {
         async *list() {
@@ -174,15 +176,21 @@ describe("fetchModels", () => {
           };
           yield { id: "vendor/small:free", context_length: 8192, architecture: { input_modalities: ["text"] }, supported_parameters: ["temperature"] };
           yield { id: "vendor/unknown" };
+          yield { id: "vendor/thinker", reasoning: { supported_efforts: ["max", "high", "low", "none"] } };
+          yield { id: "vendor/any-effort", reasoning: { supported_efforts: null } };
+          yield { id: "vendor/fixed-effort", reasoning: { mandatory: true } };
         },
       },
     };
     const models = await fetchModels(openai);
 
     expect([...models]).toEqual([
-      ["openai/gpt-4o-mini", { contextLength: 128_000, images: true, tools: true }],
-      ["vendor/small:free", { contextLength: 8192, images: false, tools: false }],
-      ["vendor/unknown", { contextLength: null, images: null, tools: null }],
+      ["openai/gpt-4o-mini", { contextLength: 128_000, images: true, tools: true, efforts: null }],
+      ["vendor/small:free", { contextLength: 8192, images: false, tools: false, efforts: null }],
+      ["vendor/unknown", { contextLength: null, images: null, tools: null, efforts: null }],
+      ["vendor/thinker", { contextLength: null, images: null, tools: null, efforts: ["low", "high", "max"] }],
+      ["vendor/any-effort", { contextLength: null, images: null, tools: null, efforts: ["low", "medium", "high", "xhigh", "max"] }],
+      ["vendor/fixed-effort", { contextLength: null, images: null, tools: null, efforts: null }],
     ]);
     expect(modelInfo(models, "openai/gpt-4o-mini").contextLength).toBe(128_000);
     expect(modelInfo(models, "openai/gpt-4o-mini:nitro").contextLength).toBe(128_000);

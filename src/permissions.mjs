@@ -1,12 +1,21 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { basename, dirname } from "node:path";
-import { ignoreAgentFolder, needsConfirmation } from "./tools.mjs";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { USER_DIR } from "./agent-core.mjs";
+import { needsConfirmation } from "./tools.mjs";
 
-// Tool calls the user allowed for good in a project, saved in .agent/permissions.json as rules
-// like "shell: npm test" (shell commands that start with it), "fetch_url: docs.python.org"
-// (pages on that host) or "edit_file" (every call of that tool).
+// Tool calls the user allowed for good in a project, as rules like "shell: npm test" (shell
+// commands that start with it), "fetch_url: docs.python.org" (pages on that host) or "edit_file"
+// (every call of that tool). They are saved in the user's own folder, by project:
+//
+//   { "/home/me/code/app": ["shell: npm test", "edit_file"] }
+//
+// not in the project, where anyone who can commit to it, or a command run in it, could add some.
 
-export const PERMISSIONS_FILE = ".agent/permissions.json";
+const FILE_NAME = "permissions.json";
+export const PERMISSIONS_FILE = `~/${USER_DIR}/${FILE_NAME}`;
+// Where the rules were saved before, in the project.
+export const OLD_PERMISSIONS_FILE = ".agent/permissions.json";
 
 // What can make one command run others, or write files: a rule for "npm test" mustn't allow
 // "npm test && rm -rf ~" or "npm test > package.json". Quotes don't help: they are kept in.
@@ -66,7 +75,7 @@ export function ruleFor(name, args) {
     return host ? `fetch_url: ${host}` : null;
   }
   // Reading a file that may hold secrets asks every time.
-  if (name === "read_file" || name === "grep") return null;
+  if (["read_file", "grep", "git"].includes(name)) return null;
   return needsConfirmation(name, args) ? name : null;
 }
 
@@ -88,20 +97,60 @@ export function allows(rules, name, args) {
   return rules.some((rule) => matches(rule, name, args));
 }
 
-/** The rules saved for the project, or none if there is no file (or it can't be read). */
-export function loadRules(file = PERMISSIONS_FILE) {
+function onlyRules(list) {
+  return Array.isArray(list) ? list.filter((rule) => typeof rule === "string" && rule.trim()) : [];
+}
+
+// The rules of all projects. Throws if there is a file, but it can't be read.
+function readStore(file) {
+  let text;
   try {
-    const { allow } = JSON.parse(readFileSync(file, "utf8"));
-    return Array.isArray(allow) ? allow.filter((rule) => typeof rule === "string" && rule.trim()) : [];
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+  try {
+    const store = JSON.parse(text);
+    if (typeof store === "object" && store !== null && !Array.isArray(store)) return store;
   } catch {
-    return [];
+    // said below
+  }
+  throw new Error(`${PERMISSIONS_FILE} isn't valid JSON`);
+}
+
+// A project's name in the file: its folder. Windows ignores case in paths. (The sandbox, which is
+// Linux, can get a Windows path too.)
+function projectKey(project) {
+  return /^([a-z]:[\\/]|\\\\)/i.test(project) ? project.toLowerCase() : project;
+}
+
+/** The rules the user saved for a project, given its full path, or null if they never saved any. */
+export function loadRules(project = process.cwd(), { home = homedir() } = {}) {
+  try {
+    const store = readStore(join(home, USER_DIR, FILE_NAME));
+    const key = projectKey(project);
+    return Object.hasOwn(store, key) ? onlyRules(store[key]) : null;
+  } catch {
+    return null;
   }
 }
 
-/** Saves the project's rules, replacing the file in one step. */
-export function saveRules(rules, file = PERMISSIONS_FILE) {
+/** Saves a project's rules, replacing the file in one step. Those of other projects stay. */
+export function saveRules(rules, project = process.cwd(), { home = homedir() } = {}) {
+  const file = join(home, USER_DIR, FILE_NAME);
+  const store = { ...readStore(file), [projectKey(project)]: rules };
   mkdirSync(dirname(file), { recursive: true });
-  ignoreAgentFolder();
-  writeFileSync(`${file}.tmp`, `${JSON.stringify({ allow: rules }, null, 2)}\n`);
-  renameSync(`${file}.tmp`, file);
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(store, null, 2)}\n`);
+  renameSync(temp, file);
+}
+
+/** The rules in the project's own folder, where older versions saved them: no longer trusted. */
+export function oldRules(file = OLD_PERMISSIONS_FILE) {
+  try {
+    return onlyRules(JSON.parse(readFileSync(file, "utf8")).allow);
+  } catch {
+    return [];
+  }
 }

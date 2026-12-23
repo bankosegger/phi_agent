@@ -7,13 +7,14 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   rmdirSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { imagePart } from "./images.mjs";
 import { backgroundProcesses, killProcessTree, spawnShell } from "./processes.mjs";
 import { fetchUrl, webSearch, webUrl } from "./web.mjs";
@@ -26,6 +27,8 @@ const MAX_OUTPUT_WAIT = 60;
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_TOOL_OUTPUT = 10_000;
 const MAX_SHELL_CAPTURE = 10 * 1024 * 1024;
+// How long a command that is stopped gets to end by itself, and then to end once killed.
+const STOP_WAIT_MS = 2000;
 const MAX_LIST_ENTRIES = 500;
 const MAX_FOUND_FILES = 200;
 const MAX_GREP_MATCHES = 100;
@@ -35,7 +38,9 @@ const MAX_IGNORED_NAMES = 5;
 const MAX_TRACKED_FILES = 1000;
 const MAX_TRACKED_MB = 50;
 const SKIPPED_DIRS = new Set(["node_modules", ".git", ".agent"]);
-const GIT_COMMANDS = ["status", "diff", "log"];
+const GIT_COMMANDS = ["status", "diff", "log", "show", "blame"];
+// The ones that show what is in files.
+const GIT_READS_FILES = new Set(["diff", "show", "blame"]);
 const GIT_LOG_DEFAULT = 20;
 const GIT_LOG_MAX = 100;
 const SEARCH_IGNORED_FOLDER = "Naming a folder git ignores, like dist, searches it anyway.";
@@ -104,14 +109,20 @@ export const tools = [
     function: {
       name: "git",
       description:
-        "Run a read-only git command in the project: status, diff, or log. Optionally limit to a project path. Does not change the repository.",
+        "Run a read-only git command in the project: status, diff, log, show (a commit's message and changes) or blame (who last changed each line of a file, when, and in which commit). Optionally limit to a project path. Does not change the repository. diff, show and blame leave out files that may hold secrets, like .env, unless one is the path, which asks the user first.",
       parameters: {
         type: "object",
         properties: {
           command: { type: "string", enum: GIT_COMMANDS },
-          path: { type: "string", description: "File or folder to limit the output to. Defaults to the whole project." },
+          path: { type: "string", description: "File or folder to limit the output to. Defaults to the whole project. blame needs a file." },
+          rev: {
+            type: "string",
+            description: "A commit, branch or tag, like HEAD~2 or main, or for diff and log also a range, like main...HEAD. For diff: what to compare with. For show, log and blame: where to start, the last commit by default.",
+          },
           staged: { type: "boolean", description: "For diff: show staged changes instead of unstaged." },
           count: { type: "integer", description: `For log: number of commits, 1-${GIT_LOG_MAX}. Defaults to ${GIT_LOG_DEFAULT}.` },
+          start_line: { type: "integer", description: "For blame: the first line, from 1." },
+          end_line: { type: "integer", description: "For blame: the last line, inclusive." },
         },
         required: ["command"],
       },
@@ -234,13 +245,14 @@ export const tools = [
     function: {
       name: "edit_file",
       description:
-        "Replace one exact occurrence of old_string with new_string in a file. Fails if old_string is missing or appears more than once, so include enough context to make it unique.",
+        "Replace one exact occurrence of old_string with new_string in a file. Fails if old_string is missing or appears more than once, so include enough context to make it unique, or set replace_all.",
       parameters: {
         type: "object",
         properties: {
           path: { type: "string" },
           old_string: { type: "string" },
           new_string: { type: "string" },
+          replace_all: { type: "boolean", description: "Replace every occurrence of old_string, like to rename something in the file" },
         },
         required: ["path", "old_string", "new_string"],
       },
@@ -411,29 +423,90 @@ export function isSecretFile(path) {
   return SECRET_FILE.test(name) && !TEMPLATE_FILE.test(name);
 }
 
+/** Whether what is read at `path` may be secret: by its name, or by that of the file it links to. */
+export function mayHoldSecrets(path) {
+  if (!path) return false;
+  if (isSecretFile(path)) return true;
+  try {
+    return isSecretFile(realPath(resolve(String(path))));
+  } catch {
+    return false; // a broken link, say, which can't be read either
+  }
+}
+
 /**
  * Whether a tool call needs the user's OK: one that changes files, runs a command or fetches a
  * page, and one that reads a file that may hold secrets, since what the model reads goes to its
  * provider.
  */
 export function needsConfirmation(name, args) {
-  if (name === "read_file" || name === "grep") return isSecretFile(args?.path);
+  if (name === "read_file" || name === "grep") return mayHoldSecrets(args?.path);
+  if (name === "git") return GIT_READS_FILES.has(args?.command) && mayHoldSecrets(args.path);
   // An MCP server's tool (see mcp.mjs) can do anything the server can.
   if (/^mcp__/.test(String(name))) return true;
   return CONFIRMED_TOOLS.has(name);
 }
 
-export function safeProjectPath(path) {
+// Whether `path` is `folder` or in it. (Names may start with "..", like "..cache".)
+function isInside(folder, path) {
+  const rel = relative(folder, path);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function isLink(path) {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+// An existing path with its links followed. The native call also undoes Windows' short names,
+// where GIT~1 is .git, but some RAM disks and network drives don't support it.
+function followLinks(path) {
+  try {
+    return realpathSync.native(path);
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") throw error;
+    return realpathSync(path);
+  }
+}
+
+/**
+ * Where `fullPath` really is, with its links followed; the part of it that doesn't exist yet is
+ * kept as it is. Throws for a broken link: writing to one would create what it points at.
+ */
+function realPath(fullPath) {
+  const missing = [];
+  for (let path = fullPath; ; path = dirname(path)) {
+    try {
+      return join(followLinks(path), ...missing);
+    } catch (error) {
+      if ((error.code !== "ENOENT" && error.code !== "ENOTDIR") || path === dirname(path)) throw error;
+      if (isLink(path)) throw new Error(`${shownPath(path)} is a broken link`);
+      missing.unshift(basename(path));
+    }
+  }
+}
+
+// Where a link itself is, rather than what it leads to: for deleting or moving it.
+function realPlace(fullPath) {
+  return join(realPath(dirname(fullPath)), basename(fullPath));
+}
+
+/**
+ * The full path of a file or folder in the project. Throws for one outside it, also when it only
+ * looks to be inside, but a link leads out. With `itself`, for a path that is a link, that
+ * is about the link, not about what it leads to.
+ */
+export function safeProjectPath(path, { itself = false } = {}) {
   if (!path || isAbsolute(path)) throw new Error("Path must be relative");
 
   const root = process.cwd();
   const fullPath = resolve(root, path);
-  const rel = relative(root, fullPath);
-
-  if (rel.startsWith("..") || isAbsolute(rel)) {
-    throw new Error("Path must stay inside the project");
-  }
-
+  if (!isInside(root, fullPath)) throw new Error("Path must stay inside the project");
+  const real = itself && fullPath !== root ? realPlace(fullPath) : realPath(fullPath);
+  if (!isInside(realPath(root), real)) throw new Error(`Path must stay inside the project, and a link in ${path} leads out of it`);
   return fullPath;
 }
 
@@ -442,25 +515,25 @@ function safeAssetPath(path) {
   if (!path || isAbsolute(path)) throw new Error("Asset path must be relative");
 
   const fullPath = resolve(assetRoot, path);
-  const rel = relative(assetRoot, fullPath);
-
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (!isInside(assetRoot, fullPath) || !isInside(realPath(assetRoot), realPath(fullPath))) {
     throw new Error("Asset path must stay inside .agent/assets");
   }
-
   return fullPath;
 }
 
 // Files the file tools may change: not inside .git, and at the project root only files that
 // exist already (like package.json), so new files go in folders instead of piling up there.
-// A new folder at the root is fine.
-function checkWritable(fullPath, { folder = false } = {}) {
-  const rel = relative(process.cwd(), fullPath);
-  if (rel.split(/[\\/]/).some((part) => part.toLowerCase() === ".git")) {
-    throw new Error("Files inside .git can't be changed.");
-  }
-  if (!folder && dirname(rel) === "." && !existsSync(fullPath)) {
-    throw new Error("New files can't be created at the project root. Put them in a folder like src/, or save generated output with write_asset.");
+// A new folder at the root is fine. Links count for both where they are and where they lead.
+function checkWritable(fullPath, { folder = false, itself = false } = {}) {
+  const root = process.cwd();
+  const real = relative(realPath(root), itself ? realPlace(fullPath) : realPath(fullPath));
+  for (const rel of [relative(root, fullPath), real]) {
+    if (rel.split(/[\\/]/).some((part) => part.toLowerCase() === ".git")) {
+      throw new Error("Files inside .git can't be changed.");
+    }
+    if (!folder && dirname(rel) === "." && !existsSync(fullPath)) {
+      throw new Error("New files can't be created at the project root. Put them in a folder like src/, or save generated output with write_asset.");
+    }
   }
 }
 
@@ -505,34 +578,49 @@ export function shellTimeout(seconds) {
   return Math.min(Math.max(1, Math.round(Number(seconds)) || SHELL_TIMEOUT_DEFAULT), SHELL_TIMEOUT_MAX);
 }
 
-function runShell(cmd, { signal, timeoutMs }) {
-  if (signal?.aborted) return formatResult({ stopped: "cancelled" });
+/**
+ * Runs a shell command in the project folder. Resolves, once it has ended, to { stdout, stderr,
+ * status, signal, error, stopped }, `stopped` being "cancelled" when `signal` stopped it or
+ * "timeout" when `timeoutMs` did (without it, a command may take as long as it likes); see
+ * formatResult. `onOutput(text, name)` is told what the command writes, as it comes, to "stdout"
+ * or "stderr".
+ */
+export function runShell(cmd, { signal, timeoutMs, onOutput } = {}) {
+  if (signal?.aborted) return Promise.resolve({ stopped: "cancelled" });
 
   return new Promise((resolvePromise) => {
     const child = spawnShell(cmd);
     const output = { stdout: "", stderr: "" };
     let stopped = null;
     let settled = false;
+    let killTimer = null;
 
     for (const name of ["stdout", "stderr"]) {
       child[name].setEncoding("utf8").on("data", (text) => {
         if (output[name].length < MAX_SHELL_CAPTURE) output[name] += text;
+        onOutput?.(text, name);
       });
     }
 
-    const stop = (reason) => {
-      if (stopped) return;
-      stopped = reason;
+    const kill = () => {
       killProcessTree(child);
       // A process that escaped the kill can hold the output pipes open; stop waiting for it.
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
         child.stdout.destroy();
         child.stderr.destroy();
         finish({ status: child.exitCode, signal: child.signalCode });
-      }, 2000).unref();
+      }, STOP_WAIT_MS);
+    };
+    // The command is interrupted first, as Ctrl+C in a terminal would, so it can clean up: git,
+    // killed outright, leaves its lock file behind, and no git command works until it is gone.
+    const stop = (reason) => {
+      if (stopped) return;
+      stopped = reason;
+      killProcessTree(child, "SIGINT");
+      killTimer = setTimeout(kill, STOP_WAIT_MS);
     };
     const onAbort = () => stop("cancelled");
-    const timer = setTimeout(() => stop("timeout"), timeoutMs);
+    const timer = timeoutMs && setTimeout(() => stop("timeout"), timeoutMs);
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) onAbort();
 
@@ -540,8 +628,11 @@ function runShell(cmd, { signal, timeoutMs }) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(killTimer);
       signal?.removeEventListener("abort", onAbort);
-      resolvePromise(formatResult({ ...output, ...result, stopped }, timeoutMs));
+      // What it had running in the background isn't stopped by an interrupt.
+      if (stopped) killProcessTree(child);
+      resolvePromise({ ...output, ...result, stopped });
     };
     child.on("error", (error) => finish({ error }));
     child.on("close", (status, exitSignal) => finish({ status, signal: exitSignal }));
@@ -576,35 +667,53 @@ async function startInBackground(cmd, signal) {
   return `Started process ${proc.id} in the background.\n${processReport(proc)}`;
 }
 
-function runGit({ command, path, staged, count }) {
+// No shell: arguments are passed to git as-is. --no-pager stops git waiting on a pager.
+function spawnGit(argv) {
+  return spawnSync("git", ["--no-pager", ...argv], { encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 });
+}
+
+// A revision can't be read as an option, like --output=<file>, nor name a file in a commit, like
+// HEAD:.env, which may hold secrets.
+const GIT_REVISION = /^[^-:\s][^:\s]*$/;
+
+function runGit({ command, path, rev, staged, count, start_line, end_line }) {
   if (!GIT_COMMANDS.includes(command)) {
     throw new Error(`git command must be one of: ${GIT_COMMANDS.join(", ")}`);
   }
+  if (rev && !GIT_REVISION.test(rev)) throw new Error("rev must be a commit, branch, tag or range, like HEAD~2 or main...HEAD");
+  const rel = path ? relative(process.cwd(), safeProjectPath(path)).replaceAll("\\", "/") : "";
+  // Paths go after "--" so git never reads them as options, and don't start with the ":" of git's
+  // own ways to name them, like ":/" for the whole repository, which the project may be a part of.
+  const paths = ["--", rel.startsWith(":") ? `./${rel}` : rel || "."];
+  const revision = rev ? [String(rev)] : [];
+  const run = (...argv) => formatResult(spawnGit([command, ...argv]), GIT_TIMEOUT_MS);
 
-  const argv = [command];
-  if (command === "status") argv.push("--short", "--branch");
-  if (command === "diff") argv.push("--no-ext-diff", "--no-textconv", ...(staged ? ["--staged"] : []));
+  if (command === "status") return run("--short", "--branch", ...paths);
   if (command === "log") {
     const max = Math.min(Math.max(1, Number(count) || GIT_LOG_DEFAULT), GIT_LOG_MAX);
-    argv.push("--oneline", `--max-count=${max}`);
+    return run("--oneline", `--max-count=${max}`, ...revision, ...paths);
+  }
+  if (command === "blame") {
+    if (!rel) throw new Error("blame needs the path of a file");
+    const lines = start_line || end_line ? ["-L", `${Math.trunc(Number(start_line)) || 1},${Math.trunc(Number(end_line)) || ""}`] : [];
+    return run("--no-textconv", "--date=short", ...lines, ...revision, ...paths);
   }
 
-  // Paths go after "--" so git never reads them as options.
-  const rel = path ? relative(process.cwd(), safeProjectPath(path)).replaceAll("\\", "/") : "";
-  argv.push("--", rel || ".");
+  // Only commits can be shown: the ID of anything else could be that of a file.
+  const what = command === "show" ? [`${rev || "HEAD"}^{commit}`] : [...(staged ? ["--staged"] : []), ...revision];
+  // The commit's message and author, without their email address.
+  const show = ["--no-ext-diff", "--no-textconv", ...(command === "show" ? ["--format=commit %H%nAuthor: %an%nDate: %as%n%n%B", "--stat", "--patch"] : [])];
+  if (mayHoldSecrets(path)) return run(...show, ...what, ...paths);
 
-  // No shell: arguments are passed to git as-is. --no-pager stops git waiting on a pager.
-  return formatResult(
-    spawnSync("git", ["--no-pager", ...argv], {
-      encoding: "utf8",
-      timeout: GIT_TIMEOUT_MS,
-      maxBuffer: 10 * 1024 * 1024,
-    }),
-    GIT_TIMEOUT_MS,
-  );
+  const changed = spawnGit([command, "--name-only", "--no-renames", "-z", ...(command === "show" ? ["--format="] : []), ...what, ...paths]);
+  if (changed.status !== 0) return formatResult(changed, GIT_TIMEOUT_MS);
+  const secrets = changed.stdout.split("\0").map((name) => name.trim()).filter(isSecretFile);
+  const output = run(...show, ...what, ...paths, ...secrets.map((name) => `:(top,exclude,literal)${name}`));
+  return secrets.length ? `${output}\n[files that may hold secrets were left out: ${nameList(secrets)}]` : output;
 }
 
-function formatResult(result, timeoutMs) {
+/** What a command printed and how it ended (see runShell), as the model reads it. */
+export function formatResult(result, timeoutMs) {
   const parts = [];
   if (result.stdout) parts.push(result.stdout);
   if (result.stderr) parts.push(`[stderr]\n${result.stderr}`);
@@ -825,7 +934,9 @@ function grep({ pattern, path, glob, ignoreCase }) {
   const searchFile = (fullPath) => {
     let text;
     try {
-      const stats = statSync(fullPath);
+      // A link found on the way isn't followed: it can lead out of the project, or to a file
+      // that holds secrets. What it leads to in the project is searched where it is.
+      const stats = fullPath === root ? statSync(fullPath) : lstatSync(fullPath);
       if (!stats.isFile() || stats.size > MAX_GREP_FILE_BYTES) return;
       text = readFileSync(fullPath, "utf8");
     } catch {
@@ -868,7 +979,7 @@ function grep({ pattern, path, glob, ignoreCase }) {
  * .pytest_cache does, by giving it a .gitignore that ignores everything in it.
  */
 export function ignoreAgentFolder() {
-  const ignoreFile = safeProjectPath(".agent/.gitignore");
+  const ignoreFile = resolve(".agent/.gitignore");
   if (existsSync(ignoreFile)) return;
   mkdirSync(dirname(ignoreFile), { recursive: true });
   writeFileSync(ignoreFile, "*\n");
@@ -1010,7 +1121,11 @@ function editMiss(text, oldString) {
   return [head, ...shown, ...more, tail].join("\n");
 }
 
-// What edit_file would write: the file's full path and new text. Throws if the edit can't be made.
+/** Whether an edit_file call is to replace every occurrence. Some models send booleans as text. */
+export const replacesAll = ({ replace_all: all }) => all === true || all === "true";
+
+// What edit_file would write: the file's full path and new text, and how many times old_string is
+// replaced in it. Throws if the edit can't be made.
 function plannedEdit(args) {
   const path = safeProjectPath(args.path);
   if (!requireString(args, "old_string")) throw new Error("old_string must not be empty");
@@ -1025,10 +1140,10 @@ function plannedEdit(args) {
 
   const count = text.split(oldString).length - 1;
   if (count === 0) throw new Error(editMiss(text, oldString));
-  if (count > 1) throw new Error(`old_string appears ${count} times, ${linesOf(text, oldString)}; add more context to make it unique`);
+  if (count > 1 && !replacesAll(args)) throw new Error(`old_string appears ${count} times, ${linesOf(text, oldString)}; add more context to make it unique, or set replace_all`);
 
-  // A replacer function avoids special "$" patterns in new_string.
-  return { path, text: text.replace(oldString, () => newString) };
+  // Unlike replace, this has no special "$" patterns in new_string.
+  return { path, text: text.split(oldString).join(newString), count };
 }
 
 // The full path and content of a write_file or append_file call. Throws if it can't be made.
@@ -1086,21 +1201,21 @@ function sameFile(a, b) {
 // What delete_file would delete: the file or folder, whether it is a folder, and the files that
 // go with it. Throws if it can't be deleted.
 function plannedDelete(args) {
-  const path = safeProjectPath(requireString(args, "path"));
+  const path = safeProjectPath(requireString(args, "path"), { itself: true });
   if (path === process.cwd()) throw new Error("The project folder itself can't be deleted");
-  if (!existsSync(path)) throw new Error(`${args.path} does not exist`);
-  checkWritable(path);
+  if (!existsSync(path) && !isLink(path)) throw new Error(`${args.path} does not exist`);
+  checkWritable(path, { itself: true });
   return { path, ...filesToTrack(path, args.path, "delete") };
 }
 
 // What move_file would move, and the files it changes: those it moves, at both their old and
 // new paths. Throws if the move can't be made.
 function plannedMove(args) {
-  const from = safeProjectPath(requireString(args, "from"));
+  const from = safeProjectPath(requireString(args, "from"), { itself: true });
   const to = safeProjectPath(requireString(args, "to"));
   if (from === process.cwd()) throw new Error("The project folder itself can't be moved");
-  if (!existsSync(from)) throw new Error(`${args.from} does not exist`);
-  checkWritable(from);
+  if (!existsSync(from) && !isLink(from)) throw new Error(`${args.from} does not exist`);
+  checkWritable(from, { itself: true });
   if (existsSync(to)) {
     if (sameFile(from, to)) throw new Error(`${args.from} and ${args.to} are the same file; to change only the case of a name, use shell`);
     const into = statSync(to).isDirectory() ? `; to move it into that folder, include the name: ${args.to.replace(/[\\/]+$/, "")}/${basename(from)}` : "";
@@ -1108,7 +1223,7 @@ function plannedMove(args) {
   }
 
   const { folder, files } = filesToTrack(from, args.from, "move");
-  if (folder && !relative(from, to).startsWith("..")) throw new Error(`${args.from} can't be moved into itself`);
+  if (folder && isInside(from, to)) throw new Error(`${args.from} can't be moved into itself`);
   checkWritable(to, { folder });
   return { from, to, files: [...files, ...files.map((file) => join(to, relative(from, file)))] };
 }
@@ -1116,7 +1231,7 @@ function plannedMove(args) {
 // Removes `dir` and the folders above it while they are empty, up to the project folder.
 function removeEmptyFolders(dir) {
   const root = process.cwd();
-  while (dir !== root && !relative(root, dir).startsWith("..")) {
+  while (dir !== root && isInside(root, dir)) {
     try {
       rmdirSync(dir);
     } catch {
@@ -1170,7 +1285,8 @@ export async function runTool(name, args, { signal, changes } = {}) {
   if (name === "shell") {
     const cmd = shellCommand(args);
     if (args.background) return startInBackground(cmd, signal);
-    return runShell(cmd, { signal, timeoutMs: shellTimeout(args.timeout) * 1000 });
+    const timeoutMs = shellTimeout(args.timeout) * 1000;
+    return formatResult(await runShell(cmd, { signal, timeoutMs }), timeoutMs);
   }
 
   if (name === "process_output") {
@@ -1237,9 +1353,9 @@ export async function runTool(name, args, { signal, changes } = {}) {
   }
 
   if (name === "edit_file") {
-    const { path, text } = plannedEdit(args);
+    const { path, text, count } = plannedEdit(args);
     trackChange(changes, path, () => writeFileSync(path, text));
-    return "ok";
+    return count > 1 ? `ok, replaced ${count} times` : "ok";
   }
 
   if (name === "append_file") {

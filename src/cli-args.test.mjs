@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseArgs } from "./cli-args.mjs";
 
-const NONE = { continue: false, sandbox: false, print: false, json: false, yes: false, plan: false, version: false, help: false, model: null };
+const NONE = { continue: false, sandbox: false, print: false, json: false, yes: false, plan: false, version: false, help: false, model: null, effort: null };
 
 describe("parseArgs", () => {
   it("takes the words that aren't options as the task", () => {
@@ -28,11 +28,18 @@ describe("parseArgs", () => {
       version: false,
       help: true,
       model: "openai/gpt-4o",
+      effort: null,
     });
     expect(parseArgs(["--version"]).options).toEqual({ ...NONE, version: true });
     expect(parseArgs(["-v"]).options).toEqual({ ...NONE, version: true });
     expect(parseArgs(["--json"]).options).toEqual({ ...NONE, json: true });
     expect(parseArgs(["-p", "--json", "summarize"])).toEqual({ options: { ...NONE, print: true, json: true }, task: "summarize" });
+  });
+
+  it("needs a level there is after --effort", () => {
+    expect(parseArgs(["--effort", "HIGH", "think hard"])).toEqual({ options: { ...NONE, effort: "high" }, task: "think hard" });
+    expect(parseArgs(["--effort=low"]).options).toEqual({ ...NONE, effort: "low" });
+    for (const args of [["--effort"], ["--effort", "extreme"], ["--effort="]]) expect(() => parseArgs(args)).toThrow("--effort needs a level: low, medium, high, xhigh, max");
   });
 
   it("needs a model after --model", () => {

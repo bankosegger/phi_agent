@@ -24,10 +24,17 @@ describe("completeLine", () => {
     expect(completeLine("/fix-", { commands: [...COMMANDS, "/fix-tests", "/fix_lint"] })).toEqual([["/fix-tests"], "/fix-"]);
   });
 
-  it("completes model IDs after /model", () => {
+  it("completes what a command takes, like model IDs after /model", () => {
     const models = ["anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5", "openai/gpt-4o-mini"];
-    expect(completeLine("/model anthropic/claude-s", { models })).toEqual([["anthropic/claude-sonnet-5.5"], "anthropic/claude-s"]);
-    expect(completeLine("/model ", { models })).toEqual([models, ""]);
+    const choices = { "/model": models, "/effort": ["low", "high"] };
+    expect(completeLine("/model anthropic/claude-s", { choices })).toEqual([["anthropic/claude-sonnet-5.5"], "anthropic/claude-s"]);
+    expect(completeLine("/model ", { choices })).toEqual([models, ""]);
+    expect(completeLine("/Effort h", { choices })).toEqual([["high"], "h"]);
+    // One that takes something else completes a path.
+    inTempDir((cwd) => {
+      mkdirSync(join(cwd, "src"));
+      expect(completeLine("/diff s", { choices, cwd })).toEqual([["src/"], "s"]);
+    });
   });
 
   it("completes the path the last word starts, keeping an @ in front of it", () => {
@@ -43,6 +50,8 @@ describe("completeLine", () => {
       expect(completeLine("fix src/", { cwd })).toEqual([["src/api.js", "src/app.js", "src/lib/"], "src/"]);
       expect(completeLine("show src/.e", { cwd })).toEqual([["src/.env"], "src/.e"]);
       expect(completeLine("read RE", { cwd })).toEqual([["README.md"], "RE"]);
+      expect(completeLine("!src/ap", { cwd })).toEqual([["src/api.js", "src/app.js"], "src/ap"]); // a shell command
+      expect(completeLine("!", { cwd })[0]).toEqual([]);
       expect(completeLine(`${join(cwd, "src")}/ap`, { cwd })[0]).toEqual([`${join(cwd, "src")}/api.js`, `${join(cwd, "src")}/app.js`]);
       // A path starting with "/" (all absolute paths, outside Windows) isn't a command.
       expect(completeLine("/src/ap", { cwd: "/", commands: COMMANDS })[1]).toBe("/src/ap");

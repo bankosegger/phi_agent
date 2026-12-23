@@ -1,7 +1,8 @@
+import { APIConnectionError, APIError } from "openai";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { claudeRequest, dropThinking, isClaudeModel, streamClaudeReply } from "./claude.mjs";
+import { STREAM_RETRIES, claudeRequest, dropThinking, isClaudeModel, streamClaudeReply } from "./claude.mjs";
 import { ContextWindow } from "./context.mjs";
 import { checkToolCall, runTool, toolsFor } from "./tools.mjs";
 
@@ -74,7 +75,7 @@ export function systemPrompt({
     "Hand searches and research that would take many reads, like where something is used or how a part of the project works, to a helper with subagent: it looks around in a context of its own and replies with what it found, which keeps this conversation short.",
     "Start servers and watchers that keep running with shell's background option, check on them with process_output, and stop them with stop_process when you no longer need them, unless the user wants them left running.",
     "New files can't be created at the project root: put them in a folder like src/. Existing root files, like package.json or README.md, can be edited. Save generated output that isn't project source, like a report or an export, with write_asset.",
-    `The user can decline file changes and shell commands. When a tool result is "${SKIPPED}", do not retry it; ask the user what they want instead.`,
+    `The user can decline file changes and shell commands. When a tool result starts with "${SKIPPED}", do not retry the call as it was: if the user said something, go by that; otherwise, ask what they want instead.`,
     "",
     `Project directory: ${cwd}`,
     `Platform: ${platform}; the shell tool runs commands with ${shell}.`,
@@ -148,18 +149,42 @@ function toolActivity(call) {
 // reached the output limit, and "content_filter" that the provider filtered it.
 const STOPS = { length: "cut_off", content_filter: "refusal" };
 
-async function collectStream(stream, { onToken, onUsage, onActivity }) {
+// Adds the reasoning in a chunk to `details`. Text and summaries come in pieces, which go on in
+// the last entry until it is signed; encrypted reasoning comes whole.
+function addReasoning(details, parts) {
+  for (const part of parts ?? []) {
+    const field = { "reasoning.text": "text", "reasoning.summary": "summary" }[part.type];
+    const last = details.at(-1);
+    if (!field || last?.type !== part.type || last.signature || (part.id && last.id && part.id !== last.id)) {
+      details.push({ ...part });
+      continue;
+    }
+    for (const [key, value] of Object.entries(part)) {
+      if (key === field) last[field] = `${last[field] ?? ""}${value ?? ""}`;
+      else if (value != null) last[key] = value;
+    }
+  }
+}
+
+// Puts a streamed reply together. What the model reasoned comes with it in `openrouter`, to go back
+// to the same model as it came (see openRouterRequest): without it, a model that reasons between
+// tool calls starts over each time.
+async function collectStream(stream, { model, signal, onToken, onUsage, onActivity }) {
   let content = "";
   let finish = null;
+  let complete = false;
   const toolCalls = [];
+  const reasoning = [];
 
   for await (const chunk of stream) {
     // Token counts (and, from OpenRouter, the cost) arrive in a last chunk with no choices.
     if (chunk.usage) onUsage?.(chunk.usage);
     finish = chunk.choices?.[0]?.finish_reason ?? finish;
+    if (finish || chunk.usage) complete = true;
 
     const delta = chunk.choices?.[0]?.delta;
     if (!delta) continue;
+    addReasoning(reasoning, delta.reasoning_details);
 
     if (delta.content) {
       content += delta.content;
@@ -175,10 +200,37 @@ async function collectStream(stream, { onToken, onUsage, onActivity }) {
     }
   }
 
+  // The SDK ends a stream whose connection was closed as if the reply were whole.
+  if (!complete && !signal?.aborted) throw new Error("the connection closed early");
+
   const message = { role: "assistant", content: content || null };
   const calls = toolCalls.filter(Boolean);
   if (calls.length) message.tool_calls = calls;
-  return { message, stop: STOPS[finish] ?? "done" };
+  const stop = STOPS[finish] ?? "done";
+  // Reasoning that was cut off isn't signed, and wouldn't be taken back.
+  if (reasoning.length && stop === "done") message.openrouter = { model, reasoning_details: reasoning };
+  return { message, stop };
+}
+
+// Whether a reply broke off along the way, so that asking again can help: the connection dropped,
+// or OpenRouter passed on that the provider failed. Other errors would only come back.
+function brokeOff(error) {
+  return !(error instanceof APIError) || error instanceof APIConnectionError || error.code === 408 || error.code >= 500;
+}
+
+// Streams a reply from OpenRouter, asking again when it breaks off, like streamClaudeReply. An
+// error before the reply starts is thrown as it is: the SDK has retried those worth it.
+async function streamOpenRouterReply({ openai, request, signal, onNotice, ...listeners }) {
+  for (let attempt = 0; ; attempt++) {
+    const stream = await openai.chat.completions.create(request, { signal });
+    try {
+      return await collectStream(stream, { model: request.model, signal, ...listeners });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!brokeOff(error) || attempt >= STREAM_RETRIES) throw error;
+      onNotice?.({ type: "retry", error });
+    }
+  }
 }
 
 function logToolCall(name, args) {
@@ -223,10 +275,10 @@ async function callTool(call, { confirmTool, onToolCall, onActivity, signal, cha
     // without asking the user to approve it.
     checkToolCall(name, args);
 
-    const approved = await confirmTool(name, args, signal);
+    const answer = await confirmTool(name, args, signal);
     // The task may have been cancelled while the user was being asked.
     if (signal?.aborted) return cancelled;
-    if (!approved) return { status: "skipped", content: SKIPPED };
+    if (answer !== true) return { status: "skipped", content: answer ? `${SKIPPED}, who said: ${answer}` : SKIPPED };
 
     // A cancelled shell command still returns its output so far, which the model should see.
     onActivity?.({ type: "running", name, args });
@@ -276,14 +328,18 @@ function forModel(messages, { canSeeImages = true, moreTools = null, readOnly = 
 // of the conversation, with the top-level mark, which moves along as the conversation grows:
 // each request reads what the one before it wrote. Other models cache by themselves.
 // `sessionId` keeps a conversation's requests with the provider that has its prompt cached.
-export function openRouterRequest({ model, messages, tools, toolChoice = null, sessionId = null }) {
-  // Content blocks from the Claude API (see claude.mjs) are for the Claude API only.
+// `effort` is how much the model reasons, for one that takes that level, going by `about` (see
+// fetchModels), or for any until the model list is in: OpenRouter drops what a model doesn't take.
+export function openRouterRequest({ model, messages, tools, toolChoice = null, sessionId = null, about = null, effort = null }) {
+  // Content blocks from the Claude API (see claude.mjs) are for the Claude API only, and reasoning
+  // is for the model it came from.
   const shown = messages.map((message) => {
-    if (!message.claude) return message;
-    const { claude, ...rest } = message;
-    return rest;
+    if (!message.claude && !message.openrouter) return message;
+    const { claude, openrouter, ...rest } = message;
+    return openrouter?.model === model ? { ...rest, reasoning_details: openrouter.reasoning_details } : rest;
   });
   const request = { model, messages: shown, tools, stream: true, stream_options: { include_usage: true } };
+  if (effort && (!about || about.efforts?.includes(effort))) request.reasoning = { effort };
   if (toolChoice) request.tool_choice = toolChoice;
   if (sessionId) request.session_id = sessionId;
   if (/^anthropic\//i.test(model)) {
@@ -297,7 +353,7 @@ export function openRouterRequest({ model, messages, tools, toolChoice = null, s
 }
 
 /**
- * One model request: to the Claude API for a Claude model like claude-opus-5-5 (with the `claude`
+ * One model request: to the Claude API for a Claude model like claude-opus-5-6 (with the `claude`
  * client), and otherwise to OpenRouter (with `openai`). Resolves to { message, stop, refusal }:
  * the reply as an assistant message, and how it stopped: "done", "cut_off" (at the model's
  * output limit), or "refusal" (the model declined, or its provider filtered the reply).
@@ -340,8 +396,15 @@ async function requestReply({
     });
   }
   if (!openai) throw new Error(`${model} is an OpenRouter model, which needs OPENROUTER_API_KEY to be set.`);
-  const stream = await openai.chat.completions.create(openRouterRequest({ model, ...request, toolChoice, sessionId }), { signal });
-  return collectStream(stream, { onToken, onActivity, onUsage: measure });
+  return streamOpenRouterReply({
+    openai,
+    request: openRouterRequest({ model, ...request, toolChoice, sessionId, about: modelInfo, effort }),
+    signal,
+    onToken,
+    onActivity,
+    onUsage: measure,
+    onNotice,
+  });
 }
 
 function refusalError(model, refusal) {
@@ -479,15 +542,18 @@ async function makeRoom({ taskStart, overflowed = false, ...options }) {
  * `canSeeImages` is false, the model gets the view_image tool; if it is false, images earlier in
  * the conversation are left out of requests. In `planMode`, the model is asked for a plan, and
  * only tools that look around run.
- * A Claude model like claude-opus-5-5 is asked through the Claude API with the `claude` client
- * (an Anthropic), with `modelInfo` (what fetchClaudeModels says about it) and an `effort` level,
- * if given; other models through OpenRouter with `openai`, keeping to the provider of
- * `sessionId`. `onNotice(notice)` hears { type: "cutOff" } when a reply stopped at the model's
- * output limit, and the notices of streamClaudeReply in claude.mjs. When the model declines a
- * request, the turn rejects with an error that says so.
+ * A Claude model like claude-opus-5-6 is asked through the Claude API with the `claude` client
+ * (an Anthropic), and other models through OpenRouter with `openai`, keeping to the provider of
+ * `sessionId`. `modelInfo` is what fetchClaudeModels or fetchModels says about the model, and
+ * `effort` how much it is to think, if given. `onNotice(notice)` hears { type: "cutOff" } when a
+ * reply stopped at the model's output limit, { type: "retry", error } when one broke off and is
+ * asked for again, and the other notices of streamClaudeReply in claude.mjs. When the model
+ * declines a request, the turn rejects with an error that says so.
  * `moreTools` offers the model tools besides the agent's own, like MCP servers' (see mcp.mjs):
  * { tools (defined as in tools.mjs), has(name), run(name, args, { signal }) }, where run resolves
  * as runTool does. They are confirmed like the agent's own, and refused in plan mode.
+ * `confirmTool(name, args, signal)` resolves to whether a call may run: true, or false, or no in
+ * the user's own words, which the model gets.
  * The subagent tool starts a helper: a turn of its own, in a conversation of its own, with the
  * same model and only the tools that look around (`readOnly`). The model gets its reply; the
  * user hears of its tool calls through the same callbacks, with a third argument,

@@ -12,7 +12,7 @@ import { USER_DIR } from "./agent-core.mjs";
 //   ---
 //   description: Review the changes for bugs
 //   argument-hint: <file>
-//   model: claude-opus-5-5
+//   model: claude-opus-5-6
 //   ---
 //   Review the uncommitted changes ...
 //
@@ -129,6 +129,14 @@ export function commandPath({ scope, file }) {
 /** Whether a message starts like a command: "/help", "/review src/app.js". "/src/app.js" is a path. */
 export function isCommandLine(line) {
   return /^\/[a-z0-9][\w-]*(\s|$)/i.test(line);
+}
+
+/**
+ * The shell command a message is, if it starts with "!", like "!npm test", without the "!"; or
+ * null. "![a chart](chart.png)" is an image in markdown.
+ */
+export function shellLine(line) {
+  return /^!(?!\[[^\]]*\]\()/.test(line) ? line.slice(1).trim() : null;
 }
 
 /**

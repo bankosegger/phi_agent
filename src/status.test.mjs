@@ -17,6 +17,15 @@ describe("createStatus", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  it("spells out control characters, like those in a file name the model writes", () => {
+    const terminal = fakeTerminal();
+    const status = createStatus({ output: terminal, now: () => 0, frames: ["a"] });
+    status.set("Writing a\x1b[2Jb.js");
+    vi.advanceTimersByTime(100);
+    expect(shown(terminal)).toBe("a Writing a^[[2Jb.js");
+    status.stop();
+  });
+
   it("shows a spinner with the elapsed time from its first tick, until stopped", () => {
     const terminal = fakeTerminal();
     let clock = 0;

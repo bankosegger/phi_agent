@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters as plain } from "node:util";
@@ -17,6 +17,7 @@ describe("statusText", () => {
   it("names the model, the branch, and the modes that change what the agent does", () => {
     expect(statusText({ model: "claude-opus-5-5" })).toBe("claude-opus-5-5");
     expect(statusText({ model: "m", git: { branch: "main", dirty: false } })).toBe("m · main");
+    expect(statusText({ model: "m", effort: "high", git: { branch: "main", dirty: false } })).toBe("m · high effort · main");
     expect(statusText({ model: "m", git: { branch: "fix/parser", dirty: true }, plan: true, sandbox: true, yes: true })).toBe("m · fix/parser* · plan mode · sandbox · approves everything");
   });
 });
@@ -110,6 +111,26 @@ describe("commandStatus", () => {
       expect(await commandStatus(command(dir, "console.log('   ');"), {}, { cwd: dir })).toBeNull();
       expect(await commandStatus(command(dir, "setTimeout(() => console.log('late'), 5000);"), {}, { cwd: dir, timeoutMs: 300 })).toBeNull();
       expect(await commandStatus("no-such-command-anywhere", {}, { cwd: dir })).toBeNull();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("ends a command that takes too long, which would keep the agent from ending", async () => {
+    const { dir, cleanup } = tempDir();
+    try {
+      const hangs = command(dir, `require("node:fs").writeFileSync("pid", String(process.pid)); setInterval(() => {}, 1000);`);
+      expect(await commandStatus(hangs, {}, { cwd: dir, timeoutMs: 1000 })).toBeNull();
+      const pid = Number(readFileSync(join(dir, "pid"), "utf8"));
+      await expect
+        .poll(() => {
+          try {
+            return process.kill(pid, 0);
+          } catch {
+            return false;
+          }
+        })
+        .toBe(false);
     } finally {
       cleanup();
     }

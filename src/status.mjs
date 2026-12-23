@@ -1,4 +1,4 @@
-import { LEGACY_GLYPHS, UNICODE_GLYPHS, displayWidth, supportsUnicode, theme, truncateEnd } from "./theme.mjs";
+import { LEGACY_GLYPHS, UNICODE_GLYPHS, displayWidth, supportsUnicode, theme, truncateEnd, visible as asVisible } from "./theme.mjs";
 
 const INTERVAL_MS = 100;
 
@@ -62,7 +62,7 @@ export function createStatus({
         timer = setInterval(render, interval);
         timer.unref?.();
       }
-      text = newText;
+      text = asVisible(newText);
     },
     /** Takes the status off the screen until its next tick, to write something else. */
     erase,

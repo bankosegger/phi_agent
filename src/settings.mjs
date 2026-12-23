@@ -8,7 +8,7 @@ import { tools } from "./tools.mjs";
 // Settings in JSON files: the user's own, for all their projects, in ~/.phi-agent/settings.json,
 // and a project's in its .phi-agent/settings.json, which git can share:
 //
-//   { "model": "claude-opus-5-5", "effort": "high", "maxToolRounds": 40, "sandbox": true }
+//   { "model": "claude-opus-5-6", "effort": "high", "maxToolRounds": 40, "sandbox": true }
 //
 // The project's win over the user's, and both over .env; command-line options win over all.
 // Anyone can commit a project's settings, so they can't loosen what the user decided: only the
@@ -32,23 +32,48 @@ function parseRule(text) {
   return { rule: words ? `${tool}: ${words}` : tool };
 }
 
+const isTexts = (value) => typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((text) => typeof text === "string");
+
 // An MCP server's settings (see mcp.mjs) as the agent starts it: { server }, or { problem }.
 function parseMcpServer(name, server) {
   if (!/^[a-zA-Z0-9_-]+$/.test(name)) return { problem: `the MCP server "${name}" needs a name of letters, digits, - and _` };
-  if (server?.url && !server.command) return { problem: `the MCP server "${name}" is at a URL: only servers started with a command work yet` };
-  if (typeof server?.command !== "string" || !server.command.trim()) return { problem: `the MCP server "${name}" needs a "command", like "npx"` };
+  if (server?.url && !server.command) return parseMcpUrl(name, server);
+  if (typeof server?.command !== "string" || !server.command.trim()) return { problem: `the MCP server "${name}" needs a "command", like "npx", or a "url"` };
   const args = server.args ?? [];
   if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string")) return { problem: `the MCP server "${name}"'s "args" should be a list of strings` };
   const env = server.env ?? {};
-  if (typeof env !== "object" || Array.isArray(env) || !Object.values(env).every((value) => typeof value === "string")) {
-    return { problem: `the MCP server "${name}"'s "env" should be an object of strings, like { "TOKEN": "…" }` };
-  }
+  if (!isTexts(env)) return { problem: `the MCP server "${name}"'s "env" should be an object of strings, like { "TOKEN": "…" }` };
   return { server: { command: server.command.trim(), args, env } };
+}
+
+// The same for a server at a URL. A header can name environment variables, like "Bearer ${TOKEN}",
+// so that a token doesn't have to be in the file. (Not the URL: a project's .env could then decide
+// where the token goes.)
+function parseMcpUrl(name, { url, headers = {}, type = "http" }) {
+  if (type === "sse") return { problem: `the MCP server "${name}" is of the older "sse" type, which the agent doesn't do: many of those have a newer "http" address too` };
+  const address = URL.canParse(url) ? new URL(url) : null;
+  if (!/^https?:$/.test(address?.protocol)) return { problem: `the MCP server "${name}"'s "url" should be a web address, like "https://mcp.example.com/mcp"` };
+  if (address.username || address.password) return { problem: `the MCP server "${name}"'s "url" has a login in it: put that in its "headers"` };
+  if (!isTexts(headers)) return { problem: `the MCP server "${name}"'s "headers" should be an object of strings, like { "Authorization": "Bearer …" }` };
+
+  const missing = new Set();
+  const filled = {};
+  for (const [header, value] of Object.entries(headers)) {
+    filled[header] = value.replace(/\$\{(\w+)\}/g, (_, variable) => process.env[variable] || (missing.add(variable), ""));
+    try {
+      new Headers({ [header]: filled[header] });
+    } catch {
+      // It isn't shown, since it may be secret.
+      return { problem: `the MCP server "${name}"'s "${header}" header has a character headers can't have, like a line break` };
+    }
+  }
+  if (missing.size) return { problem: `the MCP server "${name}"'s "headers" need ${[...missing].join(", ")} set in the environment` };
+  return { server: { url: address.href, headers: filled } };
 }
 
 // What each setting takes. `userOnly` ones only count in the user's own file, for the reason `why`.
 const SETTINGS = {
-  model: { what: "a model ID, like claude-opus-5-5", check: (value) => typeof value === "string" && /^\S+$/.test(value) },
+  model: { what: "a model ID, like claude-opus-5-6", check: (value) => typeof value === "string" && /^[^\s\x00-\x1f\x7f-\x9f]+$/.test(value) },
   effort: { what: `one of ${EFFORTS.join(", ")}`, check: (value) => EFFORTS.includes(value) },
   maxToolRounds: { what: "a whole number from 1 up", check: (value) => Number.isInteger(value) && value >= 1 },
   sandbox: { what: "true or false", check: (value) => typeof value === "boolean" },
@@ -67,7 +92,7 @@ const SETTINGS = {
     what: 'MCP servers by name, like { "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] } }',
     check: (value) => typeof value === "object" && value !== null && !Array.isArray(value),
     userOnly: true,
-    why: "a project's settings can't start programs",
+    why: "a project's settings can't add servers",
   },
 };
 
@@ -92,7 +117,7 @@ export function readSettingsFile(file, { user = false } = {}) {
     return { found: true, settings: {}, problems: [`isn't valid JSON, so it isn't used: ${error.message}`] };
   }
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
-    return { found: true, settings: {}, problems: ['should hold an object, like { "model": "claude-opus-5-5" }'] };
+    return { found: true, settings: {}, problems: ['should hold an object, like { "model": "claude-opus-5-6" }'] };
   }
 
   const settings = {};

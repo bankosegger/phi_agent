@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chdir, cwd } from "node:process";
-import { FileChanges } from "./changes.mjs";
+import { FileChanges, combineChanges } from "./changes.mjs";
 import { runTool } from "./tools.mjs";
 
 async function inTempDir(fn) {
@@ -92,6 +92,32 @@ describe("FileChanges", () => {
 
       expect(changes.undo()).toEqual([{ path: "src/a.txt", action: "kept" }]);
       expect(readFileSync("src/a.txt", "utf8")).toBe("user\n");
+    });
+  });
+
+  it("says what several tasks' changes come to", async () => {
+    await inTempDir(async () => {
+      mkdirSync("src");
+      writeFileSync("src/a.txt", "one\n");
+      writeFileSync("src/b.txt", "b\n");
+      const [first, second, third] = [new FileChanges(), new FileChanges(), new FileChanges()];
+      await runTool("write_file", { path: "src/a.txt", content: "two\n" }, { changes: first });
+      await runTool("write_file", { path: "src/b.txt", content: "B\n" }, { changes: first });
+      await runTool("write_file", { path: "src/a.txt", content: "three\n" }, { changes: second });
+      await runTool("write_file", { path: "src/c.txt", content: "c\n" }, { changes: second });
+      // Back to how it was before the first task.
+      await runTool("write_file", { path: "src/b.txt", content: "b\n" }, { changes: third });
+
+      const text = ({ path, before, after }) => [path, before?.toString() ?? null, after?.toString() ?? null];
+      expect(combineChanges([first, second, third]).map(text)).toEqual([
+        ["src/a.txt", "one\n", "three\n"],
+        ["src/c.txt", null, "c\n"],
+      ]);
+      expect(combineChanges([second]).map(text)).toEqual([
+        ["src/a.txt", "two\n", "three\n"],
+        ["src/c.txt", null, "c\n"],
+      ]);
+      expect(combineChanges([])).toEqual([]);
     });
   });
 

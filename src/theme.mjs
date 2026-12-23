@@ -61,6 +61,41 @@ export const theme = {
   plan: (text) => chalk.magenta(text),
 };
 
+// --- Text from elsewhere: the model, files, commands and servers ---
+
+// What a terminal acts on instead of showing it: control characters (all but tab and line break),
+// and the marks that show text in another order than it is in.
+const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const UNSEEN = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// An OSC sequence, like a link's, goes whole, so its address isn't left as text.
+const ESCAPES = /\x1b\[[0-9;]*m|\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+/** A color or style code (SGR), like ESC[32m. */
+export const SGR = /^\x1b\[[0-9;]*m$/;
+
+/**
+ * Text as it is, for the user to judge, like a command to approve. What the terminal would act on,
+ * which could hide a part of it or make it look like something else, is spelled out: Esc is ^[,
+ * and a mark that reverses text <U+202E>. So is a line break, ^J, unless `lines`.
+ */
+export function visible(text, { lines = false } = {}) {
+  const shown = String(text ?? "").replace(UNSEEN, (char) => {
+    const code = char.charCodeAt(0);
+    if (code < 0x20) return `^${String.fromCharCode(code + 64)}`;
+    return code === 0x7f ? "^?" : `<U+${code.toString(16).toUpperCase().padStart(4, "0")}>`;
+  });
+  return lines ? shown : shown.replaceAll("\n", "^J");
+}
+
+/** What a command or the model wrote, without color codes and other control characters. */
+export function plainText(text) {
+  return stripVTControlCharacters(String(text ?? "")).replace(CONTROLS, "");
+}
+
+/** Text with its colors and styles, but without what could move the cursor or change the terminal. */
+export function onlyStyles(text) {
+  return String(text ?? "").replace(ESCAPES, (match) => (SGR.test(match) ? match : ""));
+}
+
 /**
  * Columns a string takes in a terminal: wide characters (CJK, most emoji) take two, combining
  * marks and joiners none, and color codes none.

@@ -1,22 +1,28 @@
+import { APIError } from "openai";
 import { describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chdir, cwd } from "node:process";
-import { CANCELLED, PLAN_NOTE, agentTurn, compactMessages, createMessages, readProjectInstructions, readUserInstructions, systemPrompt } from "./agent-core.mjs";
+import { CANCELLED, PLAN_NOTE, agentTurn, compactMessages, createMessages, openRouterRequest, readProjectInstructions, readUserInstructions, systemPrompt } from "./agent-core.mjs";
 import { FileChanges } from "./changes.mjs";
+import { dropThinking } from "./claude.mjs";
 import { ContextWindow } from "./context.mjs";
 
-// Like the real SDK, the fake stream just ends (no error) once its request signal is aborted.
-// A { usage } item becomes the final chunk that reports token usage, and a { finish } item the
-// chunk that says why the reply ended.
+// Like the real SDK, the fake stream just ends (no error) once its request signal is aborted, or
+// when the connection closes ({ closed: true }), where a whole reply says why it ended last.
+// A { usage } item becomes the final chunk that reports token usage, a { finish } item the
+// chunk that says why the reply ended, and an Error is thrown.
 async function* streamOf(deltas, signal) {
+  let finish = "stop";
   for (const delta of deltas) {
-    if (signal?.aborted) return;
+    if (signal?.aborted || delta.closed) return;
+    if (delta instanceof Error) throw delta;
     if (delta.usage) yield { choices: [], usage: delta.usage };
-    else if (delta.finish) yield { choices: [{ delta: {}, finish_reason: delta.finish }] };
+    else if (delta.finish) finish = delta.finish;
     else yield { choices: [{ delta }] };
   }
+  yield { choices: [{ delta: {}, finish_reason: finish }] };
 }
 
 // Answers each request with the next reply: a list of deltas, or an Error to throw.
@@ -189,6 +195,23 @@ describe("agentTurn", () => {
     expect(seen).toEqual([["read_file", null], ["read_file", null]]);
   });
 
+  it("tells the model what the user said instead of yes", async () => {
+    const openai = fakeOpenai([
+      [toolCallDelta(0, "write_file", { path: "src/a.txt", content: "x" }), toolCallDelta(1, "write_file", { path: "src/b.txt", content: "x" })],
+      [{ content: "done" }],
+    ]);
+    const messages = createMessages();
+    await agentTurn({
+      task: "test",
+      openai,
+      messages,
+      confirmTool: async (name, args) => (args.path === "src/a.txt" ? "put it in docs/" : false),
+      onToolCall: () => {},
+    });
+    expect(messages.filter(({ role }) => role === "tool").map(({ content }) => content)).toEqual(["skipped by user, who said: put it in docs/", "skipped by user"]);
+    expect(existsSync("src/a.txt")).toBe(false);
+  });
+
   it("tells onToolResult how each tool call went", async () => {
     const openai = fakeOpenai([
       [
@@ -342,6 +365,111 @@ describe("agentTurn through OpenRouter", () => {
 // The smallest valid PNG: a 1x1 transparent pixel.
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64");
 const PNG_PART = { type: "image_url", image_url: { url: `data:image/png;base64,${PNG.toString("base64")}` } };
+
+describe("agentTurn reasoning through OpenRouter", () => {
+  const MODEL = "google/gemini-3-pro";
+  const read = toolCallDelta(0, "list_dir", {});
+
+  // Runs a task in which the model reasons, calls a tool and then replies. Resolves to the
+  // conversation, and what was sent.
+  async function reasoningTurn(deltas, options = {}) {
+    const openai = fakeOpenai([[...deltas, read], [{ content: "done" }]]);
+    const messages = createMessages({ instructions: null, userInstructions: null });
+    await agentTurn({ task: "x", openai, model: MODEL, messages, confirmTool: async () => true, onToolCall: () => {}, ...options });
+    return { openai, messages };
+  }
+
+  it("sends the model's reasoning back to it as it came, in whole pieces", async () => {
+    const { openai } = await reasoningTurn([
+      { reasoning_details: [{ type: "reasoning.text", text: "Look ", format: "anthropic-claude-v1", index: 0 }] },
+      { reasoning_details: [{ type: "reasoning.text", text: "around.", format: "anthropic-claude-v1", index: 0 }] },
+      { reasoning_details: [{ type: "reasoning.text", text: "", signature: "sig1", index: 0 }] },
+      { reasoning_details: [{ type: "reasoning.text", text: "Again.", signature: "sig2", index: 1 }] },
+      { reasoning_details: [{ type: "reasoning.summary", summary: "First", id: "rs_1" }] },
+      { reasoning_details: [{ type: "reasoning.summary", summary: " part", id: "rs_1" }] },
+      { reasoning_details: [{ type: "reasoning.encrypted", data: "abc", id: "rs_1" }, { type: "reasoning.encrypted", data: "def", id: "rs_2" }] },
+    ]);
+    expect(openai.bodies[1].messages.at(-2).reasoning_details).toEqual([
+      { type: "reasoning.text", text: "Look around.", signature: "sig1", format: "anthropic-claude-v1", index: 0 },
+      { type: "reasoning.text", text: "Again.", signature: "sig2", index: 1 },
+      { type: "reasoning.summary", summary: "First part", id: "rs_1" },
+      { type: "reasoning.encrypted", data: "abc", id: "rs_1" },
+      { type: "reasoning.encrypted", data: "def", id: "rs_2" },
+    ]);
+    expect(JSON.stringify(openai.bodies)).not.toContain('"openrouter"');
+  });
+
+  it("keeps it from other models, and forgets it once the conversation is edited", async () => {
+    const { messages } = await reasoningTurn([{ reasoning_details: [{ type: "reasoning.encrypted", data: "abc" }] }]);
+    const sent = (model) => JSON.stringify(openRouterRequest({ model, messages, tools: [] }));
+    expect(sent(MODEL)).toContain("reasoning_details");
+    expect(sent("openai/gpt-5")).not.toContain("abc");
+    expect(sent("openai/gpt-5")).not.toContain("openrouter");
+    expect(dropThinking(messages)).toBe(1);
+    expect(sent(MODEL)).not.toContain("abc");
+  });
+
+  it("asks for an effort level the model takes", () => {
+    const reasoning = (about, effort = "high") => openRouterRequest({ model: MODEL, messages: [], tools: [], about, effort }).reasoning;
+    expect(reasoning({ efforts: ["low", "high"] })).toEqual({ effort: "high" });
+    expect(reasoning({ efforts: ["low", "high"] }, "max")).toBeUndefined();
+    expect(reasoning({ efforts: null })).toBeUndefined();
+    expect(reasoning({ efforts: ["high"] }, null)).toBeUndefined();
+    // Until the model list is in, it is left to OpenRouter.
+    expect(reasoning(null)).toEqual({ effort: "high" });
+  });
+});
+
+describe("agentTurn when a reply breaks off", () => {
+  const run = (openai, options = {}) => {
+    const messages = createMessages({ instructions: null, userInstructions: null });
+    const notices = [];
+    const reply = agentTurn({ task: "x", openai, messages, confirmTool: async () => true, onToolCall: () => {}, onNotice: (notice) => notices.push(notice), ...options });
+    return { reply, messages, notices };
+  };
+
+  it("asks again when the connection drops, leaving the broken reply out of the conversation", async () => {
+    const openai = fakeOpenai([
+      [{ content: "Hal" }, new TypeError("terminated")],
+      [{ content: "Half a re" }, { closed: true }], // which the SDK takes for the end of the reply
+      [{ content: "Whole." }],
+    ]);
+    const { reply, messages, notices } = run(openai);
+    expect(await reply).toBe("Whole.");
+    expect(notices.map(({ type, error }) => [type, error.message])).toEqual([
+      ["retry", "terminated"],
+      ["retry", "the connection closed early"],
+    ]);
+    expect(messages.slice(1)).toEqual([
+      { role: "user", content: "x" },
+      { role: "assistant", content: "Whole." },
+    ]);
+  });
+
+  it("asks again when the provider fails partway, but not for other errors", async () => {
+    const failed = (code) => new APIError(undefined, { code, message: "Provider returned error" }, undefined, new Headers());
+    const openai = fakeOpenai([[{ content: "a" }, failed(502)], [{ content: "b" }]]);
+    expect(await run(openai).reply).toBe("b");
+
+    const refused = fakeOpenai([[{ content: "a" }, failed(400)], [{ content: "b" }]]);
+    await expect(run(refused).reply).rejects.toThrow("Provider returned error");
+    expect(refused.requests).toBe(1);
+  });
+
+  it("gives up after two more tries, and at once when the user cancels", async () => {
+    const broken = () => [{ content: "a" }, new TypeError("terminated")];
+    const openai = fakeOpenai([broken(), broken(), broken(), broken()]);
+    await expect(run(openai).reply).rejects.toThrow("terminated");
+    expect(openai.requests).toBe(3);
+
+    const controller = new AbortController();
+    const cancelled = fakeOpenai([broken(), broken()]);
+    const { reply, notices } = run(cancelled, { signal: controller.signal, onToken: () => controller.abort() });
+    await expect(reply).rejects.toThrow("aborted");
+    expect(cancelled.requests).toBe(1);
+    expect(notices).toEqual([]);
+  });
+});
 
 describe("agentTurn plan mode", () => {
   it("asks for a plan, and runs only the tools that look around", async () => {

@@ -1,8 +1,14 @@
 // A small MCP server for mcp.test.mjs: JSON-RPC messages, a line each, on stdin and stdout.
-// With "--silent", it never answers, to test timeouts.
+// With "--silent", it never answers, to test timeouts; with "--stubborn", it doesn't end with its
+// input or when asked to; with "--newer", it only speaks the protocol from 2026-07-28 on.
 import { createInterface } from "node:readline";
 
 const silent = process.argv.includes("--silent");
+const newer = process.argv.includes("--newer");
+if (process.argv.includes("--stubborn")) {
+  setInterval(() => {}, 1000);
+  process.on("SIGTERM", () => {});
+}
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const text = (id, value) => send({ id, result: { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] } });
 
@@ -10,7 +16,7 @@ const firstPage = [
   { name: "echo", description: "Says the text back", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
   { name: "add", description: "Adds two numbers", inputSchema: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } } } },
 ];
-const secondPage = ["fail", "image", "slow", "ask", "change", "crash", "cancelled", "argv"].map((name) => ({ name, description: `The ${name} tool` }));
+const secondPage = ["fail", "image", "slow", "ask", "change", "crash", "cancelled", "argv", "pid"].map((name) => ({ name, description: `The ${name} tool` }));
 let changed = false;
 const cancelled = [];
 const answers = new Map(); // the client's answers to this server's requests, by id
@@ -33,6 +39,10 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   const message = JSON.parse(line);
   if (message.id != null && !message.method) return answers.get(message.id)?.(message);
   const { id, method, params } = message;
+  if (newer && id != null) {
+    if (params?._meta?.["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28") return send({ id, error: { code: -32602, message: "every request needs a _meta" } });
+    if (method === "server/discover") return send({ id, result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } } });
+  }
   if (method === "initialize") {
     return send({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: { listChanged: true } }, serverInfo: { name: "fake", version: "1.0.0" } } });
   }
@@ -68,5 +78,6 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
   }
   if (name === "cancelled") return text(id, cancelled);
   if (name === "argv") return text(id, process.argv.slice(2));
+  if (name === "pid") return text(id, String(process.pid));
   send({ id, error: { code: -32602, message: `there's no tool ${name}` } });
 });

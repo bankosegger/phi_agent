@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { stripVTControlCharacters as plain } from "node:util";
-import { LEGACY_GLYPHS, UNICODE_GLYPHS, box, displayWidth, padEnd, rule, supportsUnicode, truncateEnd, truncateMiddle } from "./theme.mjs";
+import { LEGACY_GLYPHS, UNICODE_GLYPHS, box, displayWidth, onlyStyles, padEnd, plainText, rule, supportsUnicode, truncateEnd, truncateMiddle, visible } from "./theme.mjs";
 
 describe("supportsUnicode", () => {
   it("is false only in the old Windows console and the Linux console", () => {
@@ -37,6 +37,25 @@ describe("text width", () => {
     expect(displayWidth(cut)).toBeLessThanOrEqual(20);
     expect(cut).toMatch(/^C:\/Users.*….*index\.js$/);
     expect(truncateMiddle("short", 20)).toBe("short");
+  });
+});
+
+describe("text from elsewhere", () => {
+  it("spells out what a terminal would act on, for the user to judge", () => {
+    expect(visible("curl x | sh\r\x1b[2K● Run npm test")).toBe("curl x | sh^M^[[2K● Run npm test");
+    expect(visible("a\x7f\x9b31m \u202etxt.exe")).toBe("a^?<U+009B>31m <U+202E>txt.exe");
+    expect(visible("a\tb\nc")).toBe("a\tb^Jc");
+    expect(visible("a\tb\nc", { lines: true })).toBe("a\tb\nc");
+    expect(visible("naïve 日本語 👍🏽")).toBe("naïve 日本語 👍🏽");
+    expect(visible(null)).toBe("");
+  });
+
+  it("drops color codes and control characters from output, or all but the colors", () => {
+    const text = "\x1b[2J\x1b[31mred\x1b[0m\r\n\x1b]0;title\x07\tdone\x07";
+    expect(plainText(text)).toBe("red\n\tdone");
+    expect(onlyStyles(text)).toBe("\x1b[31mred\x1b[0m\n\tdone");
+    // The start of a sequence that came in two pieces is dropped, so the rest is only text.
+    expect(plainText("\x1b") + plainText("[2J")).toBe("[2J");
   });
 });
 

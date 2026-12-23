@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { imagePathsIn, words } from "./images.mjs";
-import { isSecretFile } from "./tools.mjs";
+import { mayHoldSecrets } from "./tools.mjs";
 
 // Text files named in a message with @, like @src/app.js, are attached to it as file parts, so
 // the model reads them without a tool call. Images named the same way go through imagePathsIn
@@ -49,7 +49,7 @@ export function mentionParts(text, { cwd = process.cwd(), home = homedir() } = {
     seen.add(full);
     if (images.has(full)) continue; // an image: attached by imagePathsIn
     if (!existsSync(full) || !statSync(full).isFile()) continue; // not a file: just a word
-    if (isSecretFile(full)) {
+    if (mayHoldSecrets(full)) {
       leftOut.push({ shown, reason: "it may hold secrets, like API keys, and what the model reads goes to its provider" });
       continue;
     }

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chdir, cwd } from "node:process";
-import { BackgroundProcesses, backgroundProcesses } from "./processes.mjs";
+import { BackgroundProcesses, backgroundProcesses, killCommands } from "./processes.mjs";
 import { checkToolCall, runTool } from "./tools.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -125,6 +125,24 @@ describe("background processes", () => {
       const started = await runTool("shell", { cmd: script("a.js", [[0, "a"]]), background: true });
       const id = started.match(/process (\d+)/)[1];
       await expect(runTool("stop_process", { id: 99 })).rejects.toThrow(`There is no background process 99. There are: ${id}.`);
+    });
+  });
+});
+
+describe("killCommands", () => {
+  it("ends every running command, in the background or not", async () => {
+    await inTempDir(async () => {
+      const recording = (name) => {
+        writeFileSync(`${name}.js`, `require("fs").writeFileSync("${name}.txt", String(process.pid)); setInterval(() => {}, 1000);`);
+        return `node ${name}.js`;
+      };
+      const running = runTool("shell", { cmd: recording("front") });
+      backgroundProcesses.start(recording("back"));
+      await waitFor(() => existsSync("front.txt") && existsSync("back.txt"));
+
+      killCommands();
+      expect(await running).toMatch(/^\[exit code \w+\]$/);
+      for (const name of ["front", "back"]) expect(await ended(Number(readFileSync(`${name}.txt`, "utf8")))).toBe(true);
     });
   });
 });

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commandPath, commandTask, findCommand, isCommandLine, loadCommands, nearCommand, parseCommand } from "./commands.mjs";
+import { commandPath, commandTask, findCommand, isCommandLine, loadCommands, nearCommand, parseCommand, shellLine } from "./commands.mjs";
 
 // A project folder and a home folder, each with these command files in .phi-agent/commands.
 function folders({ project = {}, home = {} }) {
@@ -125,6 +125,18 @@ describe("isCommandLine", () => {
     expect(isCommandLine("/review/x")).toBe(false);
     expect(isCommandLine("fix /the tests")).toBe(false);
     expect(isCommandLine("/")).toBe(false);
+  });
+});
+
+describe("shellLine", () => {
+  it("is what follows a ! at the start, unless that is an image", () => {
+    expect(shellLine("!npm test")).toBe("npm test");
+    expect(shellLine("! git status ")).toBe("git status");
+    expect(shellLine("![ -f a.js ] && echo yes")).toBe("[ -f a.js ] && echo yes");
+    expect(shellLine("!")).toBe("");
+    expect(shellLine("fix it!")).toBe(null);
+    expect(shellLine("/help")).toBe(null);
+    expect(shellLine("![a chart](chart.png) is too small")).toBe(null);
   });
 });
 

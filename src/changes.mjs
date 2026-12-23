@@ -32,6 +32,19 @@ function removeEmptyFolders(dir, top) {
 }
 
 /**
+ * What several tasks' changes come to, oldest first: each file that differs from what it held
+ * before the first of them, as in `files`.
+ */
+export function combineChanges(tasks) {
+  const files = new Map();
+  for (const file of tasks.flatMap((changes) => changes.files)) {
+    const { before } = files.get(file.fullPath) ?? file;
+    files.set(file.fullPath, { ...file, before });
+  }
+  return [...files.values()].filter((file) => !same(file.before, file.after));
+}
+
+/**
  * Remembers what files held before the agent's file tools changed them, so the changes can be
  * undone. Changes made by shell commands are not tracked.
  */
@@ -57,9 +70,15 @@ export class FileChanges {
     }
   }
 
-  // Project-relative paths of the files that now differ from before.
+  // The files that now differ from before, as { fullPath, path, before, after }: the project path,
+  // and what the file held, as bytes, or null if it wasn't there.
+  get files() {
+    return [...this.#files].filter(([, file]) => !same(file.before, file.after)).map(([fullPath, { path, before, after }]) => ({ fullPath, path, before, after }));
+  }
+
+  // Their project paths.
   get paths() {
-    return [...this.#files.values()].filter((file) => !same(file.before, file.after)).map((file) => file.path);
+    return this.files.map((file) => file.path);
   }
 
   /**
